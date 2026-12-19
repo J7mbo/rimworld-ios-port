@@ -444,7 +444,7 @@ void port17_prune_previous(const char *home)
     snprintf(path, sizeof path, "%s/Documents/port17-game.zip", home);
     if (file_there(path))
         return; // an install is pending; its retry or a manual restore may still need it
-    snprintf(path, sizeof path, "%s/Documents/game/port17-setup.v12.stamp", home);
+    snprintf(path, sizeof path, "%s/Documents/game/port17-setup.v13.stamp", home);
     if (!file_there(path))
         return; // the current game never finished setup; keep the fallback
     snprintf(path, sizeof path, "%s/Documents/game.previous", home);

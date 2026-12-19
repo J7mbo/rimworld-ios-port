@@ -917,7 +917,7 @@ static void sync_stikdebug_scripts(void)
     BOOL stamped = NO;
     if (game)
         stamped = [fm fileExistsAtPath:
-            [NSString stringWithFormat:@"%s/port17-setup.v12.stamp", gameDir]];
+            [NSString stringWithFormat:@"%s/port17-setup.v13.stamp", gameDir]];
 
     // 1 执行模式（上次会话）：jit_effective + jit_arena
     NSString *jit = port17_status_get(h, "jit_effective", v, sizeof v) ? @(v) : nil;
@@ -933,7 +933,7 @@ static void sync_stikdebug_scripts(void)
     // 2 Setup v9：本次实况（戳）+ 上次结果
     NSString *setupLast = port17_status_get(h, "setup_last", v, sizeof v) ? @(v) : nil;
     NSString *setupText = !game ? @"游戏不在"
-        : stamped ? @"已改写（v12 戳在）"
+        : stamped ? @"已改写（v13 戳在）"
         : @"未改写——下次启动先跑 setup";
     if (setupLast)
         setupText = [NSString stringWithFormat:@"%@\n上次：%@", setupText, setupLast];

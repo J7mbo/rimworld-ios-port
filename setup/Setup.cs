@@ -43,8 +43,17 @@
 //        标准做法——每个名字一个只含 TypeForwardedTo 的门面 dll 写进 game/（宿主下次启动把它们收进 TPA）。
 //        名单 = 安卓 host/forwarders.txt（从工坊 mod 的引用数出来的 72 个）。0.4.30 真机带 mod：
 //        DamageMotes / RimPawnChineseName 因缺 UnityEngine.CoreModule 门面 ReflectionTypeLoad。
-//   成功写 port17-setup.v12.stamp（宿主认它决定进引擎还是先跑 setup；v12 = 一百零五轮
-//   加了 DefaultAssetPackPath 改写，戳升级强制旧目录重跑一次 setup 应用新改写）。
+//   13. 线程身份调用面（v13；一百零六轮，0.4.67 真机二炸）：Waylith.PlatformSpecific.NativeThreadId
+//       .Current 的第三分支 return GetTid() 是 DllImport("libc", "gettid")——Linux/glibc 独有，
+//       iOS libSystem 不导出 gettid，而 iOS 上 IsMacOS() 为 false → 5041 新增的渲染线程启动
+//       RenderThread.RenderLoop → Current() 设备必炸 EntryPointNotFoundException（一百零四轮
+//       面差审计记过 gettid 但判了"iOS 无虞"，判错）。修法：Current 里的 OperatingSystem
+//       ::IsMacOS() 调用点 → ldc.i4.1——非 Windows 一律走 macOS 分支的 pthread_threadid_np
+//       (NULL)（iOS libSystem 同样导出，NULL=当前线程；真内核 tid，无 mach_thread_self 的
+//       send-right 泄漏）。死分支的 GetTid 留在 IL 但永不执行——P/Invoke 在执行点才解析
+//       （0.4.67 日志：TPA 装载后引擎跑了 2 秒才死在 GetTid 执行点），无害。
+//   成功写 port17-setup.v13.stamp（宿主认它决定进引擎还是先跑 setup；v13 = 一百零六轮
+//   加了 NativeThreadId 改写，戳升级强制旧目录重跑一次 setup 应用新改写）。
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -91,6 +100,7 @@ namespace Port17Setup
                 VoidifyLifetimeHooks(game, ref changed, ref kept); // 2.5：含 3 的删行（Hook/Dispose 已整哑）
                 RedirectProcessPath(game, ref changed, ref kept);
                 RedirectDefaultAssetPackPath(game, ref changed, ref kept); // 0.4.67：十跑版漏掉的第二个路径源（一百零五轮）
+                ForceNativeThreadIdentity(game, ref changed, ref kept); // 0.4.68：iOS libSystem 无 gettid（一百零六轮）
                 RetargetWaylithClr(game, ref changed, ref kept);
                 ForceConservativeTier(game, ref changed, ref kept);
                 CheapTextureChain(game, ref changed, ref kept);
@@ -108,8 +118,8 @@ namespace Port17Setup
                 Say("[setup] failed: " + e);
                 return 3;
             }
-            File.WriteAllLines(Path.Combine(game, "port17-setup.v12.stamp"),
-                new[] { "Port17Setup v12", "changed=" + changed, "kept=" + kept });
+            File.WriteAllLines(Path.Combine(game, "port17-setup.v13.stamp"),
+                new[] { "Port17Setup v13", "changed=" + changed, "kept=" + kept });
             Say($"[setup] done: {changed} rewritten, {kept} already");
             return 0;
         }
@@ -538,6 +548,69 @@ namespace Port17Setup
                     throw new InvalidOperationException($"{dll}: DefaultAssetPackPath 里没有找到 ProcessPath/env 调用——版本变了？");
                 Save(game, dll, asm);
                 Say($"[setup] {dll}: DefaultAssetPackPath 路径源 → CurrentDirectory ×{did}（宿主 chdir 过 game）");
+                changed++;
+            }
+        }
+
+        // ---- 4c. 线程身份调用面（一百零六轮，0.4.68）----
+        // Waylith.PlatformSpecific.NativeThreadId.Current() 三分支：Windows=GetCurrentThreadId、
+        // macOS=pthread_threadid_np(NULL)、兜底=return GetTid()。兜底是 DllImport("libc",
+        // EntryPoint="gettid")——Linux/glibc 独有；iOS 的 libSystem 不导出 gettid，而 iOS 上
+        // IsMacOS() 为 false → 5041 新增的 RenderThread.RenderLoop → Current() 在设备必炸
+        // EntryPointNotFoundException（0.4.67 真机二炸）。修法：Current 里的 OperatingSystem
+        // ::IsMacOS() 调用点 → ldc.i4.1——非 Windows 一律走 macOS 分支的 pthread_threadid_np
+        // (NULL)（iOS libSystem 同样导出，NULL=当前线程；真内核 tid，无 mach_thread_self 的
+        // send-right 泄漏）。死分支的 GetTid 调用留在 IL 但永不执行——P/Invoke 在执行点才
+        // 解析（0.4.67 日志：TPA 装载后引擎跑了 2 秒才死在 GetTid 执行点），无害。
+        private static void ForceNativeThreadIdentity(string game, ref int changed, ref int kept)
+        {
+            const string dll = "Waylith.dll", type = "Waylith.PlatformSpecific.NativeThreadId", method = "Current";
+            var asm = Open(game, dll);
+            if (asm == null)
+            {
+                Say($"[setup] {dll}: not present, skipped");
+                return;
+            }
+            using (asm)
+            {
+                var t = FindType(asm, type) ?? throw new InvalidOperationException($"{dll}: {type} 不在");
+                var m = t.Methods.FirstOrDefault(x => x.Name == method && x.HasBody)
+                    ?? throw new InvalidOperationException($"{dll}: {type}::{method} 不在——版本变了？（线程身份调用面）");
+                var il = m.Body.GetILProcessor();
+                int did = 0;
+                // Cecil 的 Replace 内部是移除+插入，边枚举边换会砸掉枚举器——先收集目标再换。
+                var targets = new List<Instruction>();
+                foreach (var instr in m.Body.Instructions)
+                {
+                    if (instr.OpCode != OpCodes.Call || instr.Operand is not MethodReference mr)
+                        continue;
+                    if (mr.DeclaringType?.FullName == "System.OperatingSystem" && mr.Name == "IsMacOS")
+                        targets.Add(instr);
+                }
+                foreach (var instr in targets)
+                {
+                    il.Replace(instr, Instruction.Create(OpCodes.Ldc_I4_1));
+                    did++;
+                }
+                // 幂等探测：v13 形态里 Current 已无 IsMacOS 调用、PthreadThreadId 调用在
+                //（本机嵌套 __PInvoke 是 LibraryImport 桩的本地函数，两者都认）。
+                if (did == 0)
+                {
+                    bool already = m.Body.Instructions.Any(instr =>
+                        instr.OpCode == OpCodes.Call && instr.Operand is MethodReference mr &&
+                        mr.DeclaringType?.FullName == type &&
+                        (mr.Name == "PthreadThreadId" || mr.Name == "__PInvoke"));
+                    if (already)
+                    {
+                        Say($"[setup] {dll}: NativeThreadId.Current 已强制 pthread_threadid_np 分支（跳过）");
+                        kept++;
+                        return;
+                    }
+                    throw new InvalidOperationException(
+                        $"{dll}: Current 里没有 IsMacOS/PthreadThreadId 调用——版本变了？（线程身份调用面）");
+                }
+                Save(game, dll, asm);
+                Say($"[setup] {dll}: NativeThreadId.Current IsMacOS→恒真 ×{did}（iOS 无 gettid，走 pthread_threadid_np）");
                 changed++;
             }
         }
