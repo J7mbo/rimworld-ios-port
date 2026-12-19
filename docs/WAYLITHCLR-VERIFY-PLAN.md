@@ -49,7 +49,7 @@
 | W3 | A9 收口：21-shape 矩阵 mod 真机重跑 | 每形状「过/拒」与 10.0.12 fork 一致，或差异落在 HarmonyCompat 明确不支持的形状（带值跳出） | 真机（并 W7） |
 | W4 | A10 收口：真机 inlineWatch=1，对照安卓 2026-10-23 基线（默认 8/36-37 处、TC_CallCounting=0→9/89、TieredPGO=0→3/7） | patched in X 计数与内联对象集不漂移；漂移则复核 InlineGuard 拦截面 | 真机（并 W7） |
 | W5 | D 组裁决：float "X" 十六进制格式（11 独有，Ludeon 10 无）→ 堵或记账；Math.Round 正确舍入 → 记账；Nullable.GetUnderlyingType → 记账（mod 生态无命中） | 每项有明确决定写入矩阵 | PC/离线 |
-| W6 | 替身面保鲜：scan-waylithclr 对当前 Steam 1.7.50xx 重跑（基线 103/103） | 103/103 或差异清单入矩阵 | Windows 本机 |
+| W6 | 替身面保鲜：scan-waylithclr 对当前 Steam 1.7.50xx 重跑（基线 103/103）。最近：2026-12-19 对 1.7.5041 rev1065 重跑 ✅ 103/103（setup 后副本） | 103/103 或差异清单入矩阵 | Windows 本机 |
 | W7 | 真机裁决：一次会话装 WaylithProbe + 21-shape mod，inlineWatch=1，顺带开一次帧分析器（#15） | 三份日志归 `test_work/waylith-probe/` | 真机 |
 | W8 | 回写：NET11-COMPARISON 第 5 节逐项标状态；PLAN.md 风险行更新；缺口项按既有路线扩 patch/hook（锚点在 raw11 可复核）→ W2 探针回归 | 文档三处一致 | 离线 |
 
