@@ -43,7 +43,8 @@
 //        标准做法——每个名字一个只含 TypeForwardedTo 的门面 dll 写进 game/（宿主下次启动把它们收进 TPA）。
 //        名单 = 安卓 host/forwarders.txt（从工坊 mod 的引用数出来的 72 个）。0.4.30 真机带 mod：
 //        DamageMotes / RimPawnChineseName 因缺 UnityEngine.CoreModule 门面 ReflectionTypeLoad。
-//   成功写 port17-setup.v11.stamp（宿主认它决定进引擎还是先跑 setup）。
+//   成功写 port17-setup.v12.stamp（宿主认它决定进引擎还是先跑 setup；v12 = 一百零五轮
+//   加了 DefaultAssetPackPath 改写，戳升级强制旧目录重跑一次 setup 应用新改写）。
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -89,6 +90,7 @@ namespace Port17Setup
                 NullifyRegisterPosixSignal(game, ref changed, ref kept);
                 VoidifyLifetimeHooks(game, ref changed, ref kept); // 2.5：含 3 的删行（Hook/Dispose 已整哑）
                 RedirectProcessPath(game, ref changed, ref kept);
+                RedirectDefaultAssetPackPath(game, ref changed, ref kept); // 0.4.67：十跑版漏掉的第二个路径源（一百零五轮）
                 RetargetWaylithClr(game, ref changed, ref kept);
                 ForceConservativeTier(game, ref changed, ref kept);
                 CheapTextureChain(game, ref changed, ref kept);
@@ -106,8 +108,8 @@ namespace Port17Setup
                 Say("[setup] failed: " + e);
                 return 3;
             }
-            File.WriteAllLines(Path.Combine(game, "port17-setup.v11.stamp"),
-                new[] { "Port17Setup v11", "changed=" + changed, "kept=" + kept });
+            File.WriteAllLines(Path.Combine(game, "port17-setup.v12.stamp"),
+                new[] { "Port17Setup v12", "changed=" + changed, "kept=" + kept });
             Say($"[setup] done: {changed} rewritten, {kept} already");
             return 0;
         }
@@ -464,6 +466,78 @@ namespace Port17Setup
                     throw new InvalidOperationException($"{dll}: ConfigureRuntime 里没有找到 ProcessPath/env 调用——版本变了？");
                 Save(game, dll, asm);
                 Say($"[setup] {dll}: ConfigureRuntime 路径源 → CurrentDirectory ×{did}（宿主 chdir 过 game）");
+                changed++;
+            }
+        }
+
+        // ---- 4b. 资产包路径改道的第二处（一百零五轮，0.4.67）：Bootstrap.DefaultAssetPackPath
+        // 同样用 Environment.ProcessPath 的目录找 Assets.zip——十跑版的改写只覆盖了
+        // ConfigureRuntime，这个独立方法漏网：资产包解析到真实进程可执行所在目录
+        // （LiveContainer 的 app 副本），那里没有游戏文件 → "asset pack … is missing or
+        // damaged"（0.4.66 真机首炸，一百零四轮裁决）。旧数据容器上 LC 副本恰好合并过
+        // 完整游戏文件，把洞掩盖了；0.4.66 安装分配新容器、LC 重建的副本只有 bundle 内容，
+        // 必炸。同款改写：get_ProcessPath → get_CurrentDirectory，紧随的 GetDirectoryName
+        // 让位（cwd 即目录），Combine(cwd, "Assets.zip") 落进 game。
+        private static void RedirectDefaultAssetPackPath(string game, ref int changed, ref int kept)
+        {
+            const string dll = "RimWorld.dll", type = "RimWorldWaylith.Bootstrap", method = "DefaultAssetPackPath";
+            var asm = Open(game, dll);
+            if (asm == null)
+            {
+                Say($"[setup] {dll}: not present, skipped");
+                return;
+            }
+            using (asm)
+            {
+                var t = FindType(asm, type) ?? throw new InvalidOperationException($"{dll}: {type} 不在");
+                var m = t.Methods.FirstOrDefault(x => x.Name == method && x.HasBody)
+                    ?? throw new InvalidOperationException($"{dll}: {type}::{method} 不在——版本变了？（资产包路径源）");
+                var il = m.Body.GetILProcessor();
+                var list = m.Body.Instructions;
+                var getCwd = asm.MainModule.ImportReference(
+                    typeof(Environment).GetProperty("CurrentDirectory").GetGetMethod());
+                bool already = false;
+                int did = 0;
+                for (int i = 0; i < list.Count; i++)
+                {
+                    var instr = list[i];
+                    if (instr.OpCode != OpCodes.Call && instr.OpCode != OpCodes.Callvirt)
+                        continue;
+                    if (instr.Operand is not MethodReference mr || mr.DeclaringType?.FullName != "System.Environment")
+                        continue;
+                    if (mr.Name == "get_ProcessPath" || mr.Name == "GetEnvironmentVariable")
+                    {
+                        // v3 的 ldstr "PORT17_GAME_DLL" 前缀一并归位
+                        if (mr.Name == "GetEnvironmentVariable" && i > 0 && list[i - 1].OpCode == OpCodes.Ldstr &&
+                            (string)list[i - 1].Operand == "PORT17_GAME_DLL")
+                        {
+                            il.Remove(list[i - 1]);
+                            i--;
+                        }
+                        instr.Operand = getCwd;
+                        did++;
+                        // 紧随的 GetDirectoryName 让位（cwd 即目录，栈上 string 原样通过）
+                        if (i + 1 < list.Count && list[i + 1].Operand is MethodReference dn &&
+                            dn.DeclaringType?.FullName == "System.IO.Path" && dn.Name == "GetDirectoryName")
+                        {
+                            il.Replace(list[i + 1], Instruction.Create(OpCodes.Nop));
+                        }
+                    }
+                    else if (mr.Name == "get_CurrentDirectory")
+                    {
+                        already = true; // 改写已在
+                    }
+                }
+                if (did == 0 && already)
+                {
+                    Say($"[setup] {dll}: DefaultAssetPackPath 路径源已是 CurrentDirectory（跳过）");
+                    kept++;
+                    return;
+                }
+                if (did == 0)
+                    throw new InvalidOperationException($"{dll}: DefaultAssetPackPath 里没有找到 ProcessPath/env 调用——版本变了？");
+                Save(game, dll, asm);
+                Say($"[setup] {dll}: DefaultAssetPackPath 路径源 → CurrentDirectory ×{did}（宿主 chdir 过 game）");
                 changed++;
             }
         }

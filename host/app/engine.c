@@ -387,6 +387,27 @@ int run_engine(const char *bundle_dir, const char *home)
             missing = 1;
             snprintf(buf, sizeof buf, "引擎：缺 %s（目录 %s）", wanted[i], game);
             host_log(buf);
+            continue;
+        }
+        if (strcmp(wanted[i], "Assets.zip") == 0)
+        {
+            // 一百零五轮：存在 ≠ 完整——0.4.66 真机的 Assets.zip 截断后照样过了存在性
+            // 检查，最后在引擎内 FailFast("asset pack … missing or damaged")。大小进日志，
+            // 明显过小的直接拦下（正常版本 1.7.5028/5041 都在 240–256 MB 量级）。
+            struct stat ast;
+            if (stat(buf, &ast) == 0)
+            {
+                snprintf(buf, sizeof buf, "引擎：Assets.zip %lld 字节（正常版本 240–256 MB 量级）",
+                         (long long)ast.st_size);
+                host_log(buf);
+                if (ast.st_size < 100LL * 1024 * 1024)
+                {
+                    missing = 1;
+                    snprintf(buf, sizeof buf, "引擎：Assets.zip 只有 %lld 字节——解压不完整"
+                             "（磁盘满或传输截断），请重新「更新游戏」", (long long)ast.st_size);
+                    host_log(buf);
+                }
+            }
         }
     }
     if (missing)
@@ -398,9 +419,9 @@ int run_engine(const char *bundle_dir, const char *home)
     // 文件后来被替换过。（只认当前版戳；老的 os-detect+platform 组合不再放行。）
     {
         char stamp[1100];
-        snprintf(stamp, sizeof stamp, "%s/port17-setup.v11.stamp", game);
+        snprintf(stamp, sizeof stamp, "%s/port17-setup.v12.stamp", game);
         if (!file_exists(stamp))
-            host_log("引擎：没有当前版改写戳（port17-setup.v11.stamp）——这份游戏文件没被最新 setup 改写过；"
+            host_log("引擎：没有当前版改写戳（port17-setup.v12.stamp）——这份游戏文件没被最新 setup 改写过；"
                      "重开 app 会让宿主自动跑设备内 setup");
     }
 
