@@ -15,6 +15,11 @@ namespace PortMobile
 	/// engine's input only what this class asks for (on iOS the IosInput bridge hands the fingers over itself,
 	/// see Drain), so the game sees a mouse that does what a finger means:
 	///
+	/// Once a frame the gestures are decided at the engine's event poll (EngineApplication.PrePollEvents: after the
+	/// fingers arrived, before the interface reads this frame's input), and what they decide is injected at once — the
+	/// interface sees it in the same frame, as with a real mouse. The prefix of UIRoot.UIRootUpdate is the fallback
+	/// when the poll could not be subscribed: there the injection reaches the interface a frame late.
+	///
 	/// on the map or the world (a touch the interface did not take)
 	///   tap            a left click
 	///   drag           moves the camera (the ground follows the finger)
@@ -146,6 +151,9 @@ namespace PortMobile
 		/// <summary>Nothing of a touch is on its way to the game: no finger is down, and every mouse button a finger pressed (the key wheel's right and middle ones too) is up again.</summary>
 		public static bool AllReleased => fingers.Count == 0 && !leftDown && !rightDown && !middleDown && pendingPress < 0;
 
+		/// <summary>A selection box is being dragged: the camera follows the finger at the screen's edges (EdgeScroll).</summary>
+		public static bool BoxDragging => mode == Mode.Box && dragged;
+
 		/// <summary>Whether the touch going on began in this list (a scroll view, by where it begins on the screen).</summary>
 		public static bool BeganInList(Rect outRect)
 		{
@@ -182,6 +190,13 @@ namespace PortMobile
 			MapTools.Start(harmony);
 			UiScale.Start(harmony);
 			steady = Settings.Get("tapSteady", 1) != 0;
+			string ease = Settings.Get("panEase", null);
+			if (ease != null && float.TryParse(ease, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float share))
+			{
+				panEase = Mathf.Clamp01(share);
+			}
+			panFling = Settings.Get("panFling", true);
+			TrySubscribePoll();
 			TapAssist.Start(harmony, density);
 			if (!Compat.On)
 			{
@@ -198,7 +213,7 @@ namespace PortMobile
 			}
 			MouseDecorations.Start(harmony);
 			DiagFloatMenu.Start(harmony);
-			Log("touch layer on (density " + density.ToString("F2") + ", drag threshold " + DragThreshold.ToString("F0") + " px)");
+			Log("touch layer on (density " + density.ToString("F2") + ", drag threshold " + DragThreshold.ToString("F0") + " px, pan ease " + panEase.ToString("0.##") + ", fling " + (panFling ? "on" : "off") + ")");
 		}
 
 		private static void Log(string text)
@@ -323,6 +338,11 @@ namespace PortMobile
 
 		private static void Button(int button, bool down)
 		{
+			// Known to this layer as down before it goes out: a quick tap's press is injected with no finger down, and
+			// what the engine makes of the press (DoubleTap's count) asks whether a touch is going on.
+			if (button == Left) leftDown = down;
+			else if (button == Right) rightDown = down;
+			else middleDown = down;
 			if (OperatingSystem.IsIOS())
 			{
 				IosInput.Button(button, down);
@@ -331,9 +351,6 @@ namespace PortMobile
 			{
 				glfwAndroidInjectButton(button, down ? Press : Release, 0);
 			}
-			if (button == Left) leftDown = down;
-			else if (button == Right) rightDown = down;
-			else middleDown = down;
 		}
 
 		/// <summary>
@@ -363,20 +380,36 @@ namespace PortMobile
 			}
 		}
 
-		// ---- per frame, before the engine dispatches this frame's input (prefix of UIRoot.UIRootUpdate) ----
+		// ---- once a frame. The engine's event poll (PrePollEvents) comes after the fingers arrived (UIKit's callbacks
+		// ran between frames) and before the interface reads this frame's input: the gestures decided there are injected
+		// at once and seen in the same frame. The prefix of UIRoot.UIRootUpdate is the fallback while the poll ride is
+		// not on: there the injection reaches the interface a frame late ----
 
+		/// <summary>The engine's event poll: what the fingers mean goes out at once, and the interface reads it in this frame.</summary>
+		internal static void Poll()
+		{
+			if (LongEventHandler.ShouldWaitForEvent)
+			{
+				// A loading screen: Root.Update skips the interface then, and the update-time prefix with it.
+				return;
+			}
+			Frame();
+		}
+
+		/// <summary>Prefix of UIRoot.UIRootUpdate: only while the poll ride is not on. Also where the subscription is retried until the engine is up.</summary>
 		public static void Update()
 		{
+			if (!pollSought)
+			{
+				TrySubscribePoll();
+			}
+			if (ridingThePoll)
+			{
+				return;
+			}
 			try
 			{
-				// A tier-up silently drops this prefix (0.4.17): the heartbeat is how a dead
-				// machine shows in the log instead of hiding as "only single clicks".
-				int frame = ++machineFrames;
-				if (frame == 1 || frame % 600 == 0)
-				{
-					Log("machine frame " + frame + ", fingers " + fingers.Count + ", mode " + mode);
-				}
-				Step();
+				Frame();
 			}
 			catch (Exception e)
 			{
@@ -385,7 +418,100 @@ namespace PortMobile
 			}
 		}
 
+		private static void Frame()
+		{
+			if (Current.Root == null || Find.UIRoot == null)
+			{
+				return; // the game is not up yet
+			}
+			// A tier-up silently drops a Harmony patch (0.4.17): the heartbeat is how a dead
+			// machine shows in the log instead of hiding as "only single clicks"; the frames
+			// a second, how a machine too slow shows (a drag is only as smooth as its frames).
+			int frame = ++machineFrames;
+			if (frame == 1 || frame % 600 == 0)
+			{
+				double now = Now;
+				if (heartbeatAt == 0)
+				{
+					heartbeatAt = now;
+				}
+				else
+				{
+					Log("machine frame " + frame + ", fingers " + fingers.Count + ", mode " + mode + ", " + (600.0 / Math.Max(now - heartbeatAt, 1e-6)).ToString("F1") + " frames a second");
+					heartbeatAt = now;
+				}
+			}
+			Step();
+		}
+
 		private static int machineFrames;
+		private static double heartbeatAt;
+
+		private static bool ridingThePoll, pollSought;
+
+		/// <summary>The gestures ride the engine's event poll: decided after the fingers arrive, before the interface reads them.</summary>
+		private static void TrySubscribePoll()
+		{
+			try
+			{
+				Waylith.EngineApplication app = Waylith.EngineApplication.Instance;
+				if (app == null)
+				{
+					return; // not up yet; the update-time prefix stands in until it is
+				}
+				app.PrePollEvents += AtPoll;
+				ridingThePoll = true;
+				pollSought = true;
+				Log("touch layer rides the engine's event poll (decided after the fingers arrive, before the interface reads them)");
+			}
+			catch (Exception e)
+			{
+				pollSought = true;
+				Log("the engine's event poll could not be ridden (the gestures are decided in the update, a frame late): " + e.Message);
+			}
+		}
+
+		private static void AtPoll(Waylith.EngineApplication app)
+		{
+			Poll();
+		}
+
+		// What a touch was, for the log (verbose): its frames, the finger's move samples, the largest step the finger
+		// made in one frame (a sample lost to the frame's pacing) and the largest gap between two frames (a hitch).
+		private static int statFrames, statSamples;
+		private static Vector2 statLast;
+		private static double statLastTime, statMaxGap;
+		private static float statMaxStep, statTravel;
+
+		private static void NoteTouchFrame(Finger finger)
+		{
+			double now = Now;
+			if (statFrames > 0)
+			{
+				statMaxGap = Math.Max(statMaxGap, now - statLastTime);
+				float step = (finger.pos - statLast).magnitude;
+				if (step > 0f)
+				{
+					statMaxStep = Math.Max(statMaxStep, step);
+					statTravel += step;
+				}
+			}
+			statLast = finger.pos;
+			statLastTime = now;
+			statFrames++;
+		}
+
+		private static void TouchOver()
+		{
+			if (Verbose && statFrames > 0)
+			{
+				Trace("touch over: " + statFrames + " frames, " + statSamples + " move samples, " + statTravel.ToString("F0") + " px travelled, largest step " + statMaxStep.ToString("F1") + " px, largest gap between frames " + (statMaxGap * 1000.0).ToString("F0") + " ms"
+					+ (statSamples < statFrames ? " (fewer samples than frames: the finger's news came in bursts)" : ""));
+			}
+			statFrames = statSamples = 0;
+			statMaxGap = 0;
+			statMaxStep = statTravel = 0f;
+		}
 
 		private static void Step()
 		{
@@ -426,6 +552,11 @@ namespace PortMobile
 				// Whatever the touch became: a hold that a second finger joined is still holding back the left button
 				// (testers, 2026-10-22: after that no press reached the map, and no drag on it moved it).
 				Interface.HoldEnded();
+				if (mode == Mode.Pan && panFling)
+				{
+					// The lift of a map drag keeps the finger's speed, as the game's own middle drag does.
+					FlingMap();
+				}
 				if (mode == Mode.ListScroll)
 				{
 					Interface.EndListScroll(true);
@@ -463,6 +594,8 @@ namespace PortMobile
 				}
 				mode = Mode.None;
 				gestureWindow = null;
+				panDebt = Vector2.zero;
+				TouchOver();
 				if (tapInList)
 				{
 					// A tap in a list: the press now, the release next frame (above), a click for the game.
@@ -500,6 +633,7 @@ namespace PortMobile
 				return;
 			}
 			Finger first = fingers[0];
+			NoteTouchFrame(first);
 			if (mode == Mode.Finished)
 			{
 				KeepBoxOff();
@@ -563,6 +697,9 @@ namespace PortMobile
 					Recorder.TouchMode("list");
 					return;
 				}
+				// The answer of the map to this press alone counts below: the frame the interface handles it in is one
+				// past the one this poll runs in, so an answer left over from the touch before would pass for it otherwise.
+				mapPressFrame = -1;
 				Button(Left, true);
 				Trace("touch begins at " + first.pos);
 				return;
@@ -606,7 +743,10 @@ namespace PortMobile
 					{
 						mode = Mode.Pan;
 						KeepBoxOff();
-						Pan(first.pos - first.start);
+						// The ground is the finger's whole travel so far behind: it closes on the finger over a few
+						// frames (PanCatchUp) rather than jumping by the drag threshold and more in one.
+						panDebt = first.pos - first.start;
+						PanCatchUp();
 					}
 					else if (held)
 					{
@@ -631,6 +771,7 @@ namespace PortMobile
 				case Mode.Pan:
 					KeepBoxOff();
 					Pan(delta);
+					PanCatchUp();
 					break;
 				case Mode.Tool:
 					if (MapTools.Deferred && moved)
@@ -639,7 +780,8 @@ namespace PortMobile
 						MapTools.CancelDeferred();
 						mode = Mode.Pan;
 						KeepBoxOff();
-						Pan(first.pos - first.start);
+						panDebt = first.pos - first.start;
+						PanCatchUp();
 					}
 					break;
 				case Mode.ListPending:
@@ -755,7 +897,8 @@ namespace PortMobile
 			}
 			if (cursorOffset != Vector2.zero)
 			{
-				cursorOffset *= 0.7f;
+				// The cursor closes in on the finger by a share of what is left, per 1/60 s of frame time.
+				cursorOffset *= 1f - Share(0.3f);
 				if (cursorOffset.sqrMagnitude < 1f)
 				{
 					cursorOffset = Vector2.zero;
@@ -815,7 +958,7 @@ namespace PortMobile
 				{
 					Zoom(pinchDistance / distance);
 				}
-				Pan(centre - pinchCentre);
+				Pan(centre - pinchCentre, false);
 			}
 			pinchDistance = distance;
 			pinchCentre = centre;
@@ -841,6 +984,7 @@ namespace PortMobile
 		{
 			Interface.EndListScroll(false);
 			KeepBoxOff();
+			panDebt = Vector2.zero;
 			MapTools.CancelDeferred();
 			if (Playing && Find.DesignatorManager != null && Find.DesignatorManager.Dragger.Dragging)
 			{
@@ -869,8 +1013,20 @@ namespace PortMobile
 			}
 		}
 
+		// A drag on the map begins past the drag threshold: the ground is then the finger's whole travel behind. It catches
+		// up by this share a frame instead of jumping the whole way at once (mobile.txt: panEase, 0 to jump as before).
+		private static float panEase = 0.5f;
+		private static Vector2 panDebt;
+		// The map keeps the speed of the finger when it lifts from a drag, as the game's own middle drag does
+		// (CameraDriver.velocity, decaying by its camSpeedDecayFactor): the drag's last movements in the game's units.
+		// mobile.txt: panFling=0 for the dead stop.
+		private static bool panFling = true;
+		private static List<(double time, Vector2 world)> panRecords = new List<(double, Vector2)>();
+		private static AccessTools.FieldRef<CameraDriver, Vector3> mapVelocity;
+		private static bool mapVelocitySought;
+
 		/// <summary>Moves the camera so that the ground follows the finger (window pixels, y down).</summary>
-		private static void Pan(Vector2 pixels)
+		private static void Pan(Vector2 pixels, bool finger = true)
 		{
 			if (pixels == Vector2.zero)
 			{
@@ -883,7 +1039,119 @@ namespace PortMobile
 			}
 			else if (Find.CurrentMap != null)
 			{
-				MapDolly(Find.CameraDriver) += new Vector2(-logical.x, logical.y) / UI.CurUICellSize();
+				Vector2 world = new Vector2(-logical.x, logical.y) / UI.CurUICellSize();
+				MapDolly(Find.CameraDriver) += world;
+				if (finger)
+				{
+					if (panRecords.Count > 16)
+					{
+						panRecords.RemoveRange(0, 8);
+					}
+					panRecords.Add((Now, world));
+				}
+				EndCameraJump(Find.CameraDriver);
+			}
+		}
+
+		/// <summary>
+		/// What the ground still owes a drag that began past the drag threshold (its share of it a frame): the map closes
+		/// on the finger within a few frames instead of jumping the whole way in one.
+		/// </summary>
+		private static void PanCatchUp()
+		{
+			if (panDebt == Vector2.zero)
+			{
+				return;
+			}
+			Vector2 pay = panEase >= 1f ? panDebt : panDebt * Share(panEase);
+			panDebt -= pay;
+			if (panDebt.magnitude < 0.5f)
+			{
+				pay += panDebt;
+				panDebt = Vector2.zero;
+			}
+			Pan(pay, false);
+		}
+
+		/// <summary>
+		/// The map keeps the speed of the finger at the end of a drag, as the game gives it to a middle drag that is let
+		/// go (CameraDriver.Update: GetExtraVelocityFromReleasingDragButton on the last 50 ms, 0.75): the movements of the
+		/// last moments summed over the age of the oldest of them, into the camera's own velocity, which decays by its own
+		/// factor. The world has no such velocity: there the drag stops as it did.
+		/// </summary>
+		private static void FlingMap()
+		{
+			List<(double time, Vector2 world)> records = panRecords;
+			panRecords = new List<(double, Vector2)>();
+			if (OnWorld || Find.CurrentMap == null || records.Count == 0)
+			{
+				return;
+			}
+			double now = Now, oldest = 0;
+			Vector2 sum = Vector2.zero;
+			for (int i = 0; i < records.Count; i++)
+			{
+				if (now - records[i].time > 0.05)
+				{
+					continue;
+				}
+				oldest = Math.Max(oldest, now - records[i].time);
+				sum += records[i].world;
+			}
+			if (oldest <= 0 || sum == Vector2.zero)
+			{
+				return;
+			}
+			if (!mapVelocitySought)
+			{
+				mapVelocitySought = true;
+				try
+				{
+					mapVelocity = AccessTools.FieldRefAccess<CameraDriver, Vector3>("velocity");
+				}
+				catch (Exception e)
+				{
+					Log("the map does not keep a drag's speed (CameraDriver.velocity not as expected): " + e.Message);
+				}
+			}
+			if (mapVelocity == null)
+			{
+				return;
+			}
+			CameraDriver driver = Find.CameraDriver;
+			Vector2 extra = sum / (float)oldest * 0.75f;
+			mapVelocity(driver) += new Vector3(extra.x, 0f, extra.y);
+			EndCameraJump(driver);
+			if (Verbose && extra.magnitude > 0.5f)
+			{
+				Trace("the map keeps the drag's speed: " + extra.magnitude.ToString("F1") + " a second");
+			}
+		}
+
+		// The camera's own travel of a jump to a place (a colonist on the bar, a letter's look) ends under a finger's
+		// drag, as it does under the game's middle drag (CameraDriverOnGUI calls JumpOnNextUpdate for it): while it moves,
+		// CameraDriver.Update gives the root position to it every frame and the pan is lost. The field is looked up on the
+		// first drag, not when the class starts: an engine that renamed it loses this, not the touch layer.
+		private static AccessTools.FieldRef<CameraDriver, CameraPanner> mapPanner;
+		private static bool mapPannerSought;
+
+		private static void EndCameraJump(CameraDriver driver)
+		{
+			if (!mapPannerSought)
+			{
+				mapPannerSought = true;
+				try
+				{
+					mapPanner = AccessTools.FieldRefAccess<CameraDriver, CameraPanner>("panner");
+				}
+				catch (Exception e)
+				{
+					Log("the camera's jump is not ended under a drag (CameraDriver.panner not as expected): " + e.Message);
+				}
+			}
+			if (mapPanner != null && driver != null)
+			{
+				mapPanner(driver).JumpOnNextUpdate();
 			}
 		}
 
@@ -904,6 +1172,13 @@ namespace PortMobile
 		}
 
 		private static double Now => Time.realtimeSinceStartupAsDouble;
+
+		/// <summary>
+		/// A share the layer took per frame, at 60 frames a second, as a share of this frame: the cursor closing in on the
+		/// finger and the ground catching up take the same time at any frame rate (Time.deltaTime is the last frame's at
+		/// the poll).
+		/// </summary>
+		private static float Share(float at60) => 1f - Mathf.Pow(1f - at60, Mathf.Clamp(Time.deltaTime * 60f, 0.25f, 4f));
 
 		// ---- the fingers ----
 
@@ -951,6 +1226,7 @@ namespace PortMobile
 					if (finger != null && finger.pos != pos)
 					{
 						finger.pos = pos;
+						statSamples++;
 						return true;
 					}
 					return false;
