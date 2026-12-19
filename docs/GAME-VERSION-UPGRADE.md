@@ -87,6 +87,26 @@ dotnet setup\bin\Release\net8.0\Port17Setup.dll <副本目录> prebuilt
 | watcher 存根 | build-portlayers 末步自动 | `smoke: all passed` |
 | 版本提醒面 | 读 `mobile/VersionNotice.cs` | OldestWorking 一般不动；BuiltFor 升后旧游戏包收"建议更新"提醒是设计行为 |
 
+## 5b. 5028→5041 两轮真机炸点复盘（0.4.66/0.4.67 事故，下次更新前必读）
+
+这次同步连炸两轮真机（0.4.66 资产包 SIGABRT、0.4.67 gettid SIGABRT，105/106 轮修复，0.4.68 跑通）。两个炸点性质不同，共同点：**都只炸在设备上，桌面全绿**。
+
+**炸点一：资产包路径源（0.4.66 首炸）**
+- 5041 的 `RimWorldWaylith.Bootstrap` 里有两处 `Environment.ProcessPath` 定位 Assets.zip；setup 的 `RedirectProcessPath` 只扫 `ConfigureRuntime` 方法体，独立方法 `DefaultAssetPackPath()` 漏网 → 设备上资产包解析到 LC 的 app 副本（那里没有游戏文件）。
+- 为什么 5028 时代四十多轮从没炸：旧数据容器的 LC 副本恰好合并过完整游戏文件，"碰巧有" Assets.zip 把洞盖住了；0.4.66 安装时 LiveContainer 分了全新容器、重建副本只有 bundle 内容 → 掩盖消失，必炸。
+- 教训：LC 容器随安装轮换（058350BD → 5A70CC64 → 058350BD → 5A70CC64，已四换，0.4.68 日志再次实证），**"ProcessPath 目录里有游戏文件"这个假设永远不成立**。一切文件定位走 `CurrentDirectory`（宿主 chdir 过 game 目录）。
+
+**炸点二：libc.gettid（0.4.67 二炸）**
+- 5041 新增 `Waylith.PlatformSpecific.NativeThreadId.Current()`：Windows/`pthread_threadid_np`（macOS）两分支 + 兜底 `DllImport("libc", "gettid")`。**iOS 的 libSystem 从来不导出 gettid**（Linux/glibc 独有；Darwin 查内核线程 id 的姿势是 `pthread_threadid_np`，引擎自己的 macOS 分支就在这么干）。iOS 上 `IsMacOS()` 为 false 必走兜底 → 5041 新增的渲染线程启动路径一碰就 `EntryPointNotFoundException`。
+- 为什么第 4 节的面差审计没拦住：审计**发现了**（libc 新增 gettid/unsetenv 两入口），但凭"iOS 17.4+ 无虞"的印象放行了 gettid——判错。审计的价值在"发现"，不在"判断"；**判断必须逐条对照目标平台真实导出表，不能凭版本号印象**。
+- 为什么桌面抓不到：桌面 glibc 有 gettid、桌面没有 LC 宿主——"setup 实跑新旧副本日志逐行零差异 + smoke 全绿"照样二炸。桌面验证只能证明改写链没坏，证明不了设备路径差异。
+
+**下次更新的硬性新检查（并入第 5 节执行）**
+1. 面差审计发现的新 P/Invoke 入口**逐条**验证 iOS libSystem 真实导出；拿不准的一律按炸点处理（进 setup 改写或 PortHooks 写替身）。对照姿势：反编译看引擎自己在 macOS 分支用什么 API。
+2. 变化 dll 里**新增的方法体**全文扫 `Environment.ProcessPath` / `AppContext.BaseDirectory` / `Assembly.Location` / `Process.MainModule` 等"进程位置"读取点——命中即对照 setup 改写清单。改写清单按已知方法登记，新方法会用新读取点漏网（DefaultAssetPackPath 的教训）。
+3. 待做强化：把 ProcessPath 类改写从"指定方法"升级为"全程序集扫 get_ProcessPath 调用点"；对 DllImport("libc") 声明做 iOS 导出白名单 loud-fail 检查。做出来之前只能靠上面两条人工扫。
+4. 真机首启日志的阅读顺序：setup-log 改写计数 → 引擎就绪检查行（如 `Assets.zip … 字节`）→ 若闪退，先对照 mdtables-diff 的方法级差异看崩溃点是否落在**新版本新增代码**里，再怀疑打包/传输（0.4.66 当时先怀疑磁盘/截断，方向就偏了）。
+
 ## 6. 版本号、文档、出包
 
 1. `host/app/Info.plist` 的 `CFBundleShortVersionString` 是唯一硬编码版本号，bump（如 0.4.58 → 0.4.59）；改完用 `[xml](Get-Content … -Raw)` 解析一遍防手滑。
