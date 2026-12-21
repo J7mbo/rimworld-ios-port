@@ -13,10 +13,12 @@ namespace PortMobile
 	/// layer normally drains the GLFW Android queue, so on the IOS backend those raw events would
 	/// bypass every gesture rule. Take the raw events over, feed them to Touch, and send the mouse
 	/// actions Touch decides on back through WindowBase's injection entry points.
-/// The same for keys and text (the key wheel, the latches, the soft keyboard): the shim's GLFW event queue has
+	/// The same for keys and text (the key wheel, the latches, the soft keyboard): the shim's GLFW event queue has
 	/// no reader under the IOS backend, so keys go through the platform's input injector, and the launcher's hidden
 	/// keyboard field moves into the engine's view (glfwIosEngineView): its commits come back through the touch queue; the
-/// engine's deleteBackward is patched into a Backspace key (the original reads IME state the port never feeds).
+	/// engine's deleteBackward is patched into a Backspace key (the original reads IME state the port never feeds).
+	/// HandleMouseTouch, HandleHover and HandleKey are also the only clean sources of a *real* mouse and a *real*
+	/// hardware keyboard for InputMode: WindowBase's injection methods never reach them.
 	/// </summary>
 	internal static class IosInput
 	{
@@ -65,6 +67,7 @@ namespace PortMobile
 
 			harmony = source;
 			PatchRawTouches();
+			PatchInputModeSignals();
 			if (rawTouchHooked)
 			{
 				PatchNativeGestures("HandleScroll");
@@ -117,7 +120,63 @@ namespace PortMobile
 
 		private static bool Skip()
 		{
-			return !touchHookFailed && !injectionFailed && injectionReady;
+			// The explicit mouse choice leaves the engine's own gestures on; only automatic/touch hands fingers to Touch.
+			return InputMode.MouseChosen || (!touchHookFailed && !injectionFailed && injectionReady);
+		}
+
+		/// <summary>
+		/// The automatic input mode follows the latest real source. These engine methods see only hardware traffic:
+		/// Touch's synthetic mouse goes through WindowBase.Inject*, and the soft keyboard's text goes through
+		/// HandleInsertText, so neither can pretend to be a mouse or a hardware key.
+		/// </summary>
+		private static void PatchInputModeSignals()
+		{
+			try
+			{
+				Type owner = AccessTools.TypeByName("Waylith.Windowing.Backends.IOS.IOSWindow");
+				if (owner == null)
+				{
+					throw new TypeLoadException("Waylith.Windowing.Backends.IOS.IOSWindow");
+				}
+				int patched = 0;
+				patched += PatchSignal(owner, "HandleMouseTouch", nameof(NoteMouse));
+				patched += PatchSignal(owner, "HandleHover", nameof(NoteMouse));
+				patched += PatchSignal(owner, "HandleKey", nameof(NoteKeyboard));
+				Console.WriteLine("[mobile] input mode signals: " + patched + "/3 engine hooks patched");
+			}
+			catch (Exception e)
+			{
+				Console.WriteLine("[mobile] input mode signals failed: " + e.Message);
+			}
+		}
+
+		private static int PatchSignal(Type owner, string engineMethod, string prefixName)
+		{
+			try
+			{
+				MethodInfo method = AccessTools.Method(owner, engineMethod);
+				if (method == null)
+				{
+					throw new MissingMethodException(owner.FullName, engineMethod);
+				}
+				harmony.Patch(method, prefix: new HarmonyMethod(typeof(IosInput), prefixName));
+				return 1;
+			}
+			catch (Exception e)
+			{
+				Console.WriteLine("[mobile] input mode signal left off (" + engineMethod + "): " + e.Message);
+				return 0;
+			}
+		}
+
+		private static void NoteMouse()
+		{
+			InputMode.NoteMouse();
+		}
+
+		private static void NoteKeyboard()
+		{
+			InputMode.NoteKeyboard();
 		}
 
 		/// <summary>
@@ -158,6 +217,11 @@ namespace PortMobile
 		/// <summary>Returns false for finger-only sets, whose engine handling is now Touch's injected mouse.</summary>
 		private static bool BeforeHandleTouches(object __instance, object[] __args)
 		{
+			// An explicit mouse-and-keyboard choice belongs to the engine: fingers degrade to clicks, as on the PC.
+			if (InputMode.MouseChosen)
+			{
+				return true;
+			}
 			if (touchHookFailed || injectionFailed || __args == null || __args.Length < 3 || !EngineReady())
 			{
 				return true;

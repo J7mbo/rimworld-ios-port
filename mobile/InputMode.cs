@@ -9,11 +9,12 @@ using Verse;
 namespace PortMobile
 {
 	/// <summary>
-	/// A mouse and a keyboard, or fingers (the user, 2026-10-23: a player with a mouse found the touch layer's ways; "在接入
-	/// 键鼠时，自动改为原版键鼠操作逻辑，去掉键鼠改为当前的触屏逻辑"). A real mouse always reached the game as a mouse (the
-	/// Android GLFW reports its pointer, buttons and wheel), but what the port changes in the game for a finger's sake
-	/// applied to it as well. The phone's Java side keeps the list of external mice and keyboards (MainActivity.inputDevices,
-	/// an InputDeviceListener: plugged in, paired, gone); this class asks for it about once a second.
+	/// A mouse and a keyboard, or fingers. On Android the phone's Java side keeps the list of external mice and
+	/// keyboards (MainActivity.inputDevices, an InputDeviceListener: plugged in, paired, gone) and this class asks for
+	/// it about once a second. iOS has no such list in the shim; there the real inputs speak for themselves, as the
+	/// TouchRemote mod does on the PC: a finger, a real mouse, or a hardware key records when it was last used, and in
+	/// the automatic mode the latest speaker wins. A paired but idle mouse or keyboard therefore does not take the
+	/// screen away.
 	///
 	/// With a mouse connected the game's own pointer handling comes back:
 	///   tooltips show under the pointer (Interface.BeforeTooltips took every tooltip away while no finger was down);
@@ -42,20 +43,27 @@ namespace PortMobile
 		private const string Auto = "auto", TouchOnly = "touch", MouseAndKeys = "mouse";
 
 		private static string setting = Normalized(Settings.Get("inputMode", Auto));
-		// Whether the mouse's and the keyboard's ways are on (automatic): on as soon as one is there (see Update), off once it
-		// is gone and a finger has touched the screen.
+		// Android keeps the connection list (below). iOS keeps the times at which the real sources were last used; the
+		// callbacks run before Touch.Step, so the next frame's Update applies the change together with the UI state.
 		private static bool mouseConnected, keyboardConnected, unavailable, announced;
 		private static volatile bool fingerTouched;
 		private static string devices = "";
 		private static readonly byte[] buffer = new byte[1024];
 		private static int nextPoll;
-		private static bool lastMouse, lastKeyboard;
+		private static bool lastAppliedMouse, lastAppliedKeyboard;
+		private static double lastTouch, lastMouse, lastKeyboard;
+
+		/// <summary>The player's explicit "mouse and keyboard" choice, as distinct from the automatic state.</summary>
+		internal static bool MouseChosen => setting == MouseAndKeys;
 
 		/// <summary>The game's own mouse handling (a mouse is connected, or chosen).</summary>
-		public static bool Mouse => setting == MouseAndKeys || (setting == Auto && mouseConnected);
+		public static bool Mouse => setting == MouseAndKeys || (setting == Auto && (UsesLastInput ? lastMouse > lastTouch : mouseConnected));
 
 		/// <summary>The game's own keyboard handling (a keyboard is connected, or chosen).</summary>
-		public static bool Keyboard => setting == MouseAndKeys || (setting == Auto && keyboardConnected);
+		public static bool Keyboard => setting == MouseAndKeys || (setting == Auto && (UsesLastInput ? lastKeyboard > lastTouch : keyboardConnected));
+
+		private static double Clock => Environment.TickCount64 / 1000.0;
+		private static bool UsesLastInput => OperatingSystem.IsIOS();
 
 		private static string Normalized(string value)
 		{
@@ -65,6 +73,12 @@ namespace PortMobile
 		/// <summary>Every frame, from Touch, before anything else of the touch layer: the devices, once a second.</summary>
 		public static void Update()
 		{
+			if (UsesLastInput)
+			{
+				// The UIKit hooks already stamped the last real input; do the UI-side work on the game's frame.
+				Apply(true);
+				return;
+			}
 			if (unavailable || Time.frameCount < nextPoll)
 			{
 				return;
@@ -96,6 +110,7 @@ namespace PortMobile
 			// finger shows that the player has gone over to the screen.
 			bool finger = fingerTouched;
 			fingerTouched = false;
+			if (finger) lastTouch = Clock;
 			mouseConnected = mouseNow || (mouseConnected && !finger);
 			keyboardConnected = keyboardNow || (keyboardConnected && !finger);
 			Apply(true);
@@ -104,7 +119,30 @@ namespace PortMobile
 		/// <summary>From Touch: a finger has come down on the screen.</summary>
 		public static void FingerTouched()
 		{
-			fingerTouched = true;
+			lastTouch = Clock;
+			if (!UsesLastInput)
+			{
+				fingerTouched = true;
+			}
+		}
+
+		/// <summary>From an iOS hook that sees only a real mouse: no synthetic cursor from the touch layer comes here.</summary>
+		public static void NoteMouse()
+		{
+			// A mouse brushing past a live gesture must not take it over; after the gesture the next move speaks up.
+			if (!Touch.TouchInProgress)
+			{
+				lastMouse = Clock;
+			}
+		}
+
+		/// <summary>From IOSWindow.HandleKey: the hardware keyboard, not the soft keyboard or the injected keys.</summary>
+		public static void NoteKeyboard()
+		{
+			if (!Touch.TouchInProgress)
+			{
+				lastKeyboard = Clock;
+			}
 		}
 
 		private static bool lastDevicesUnavailable;
@@ -160,21 +198,33 @@ namespace PortMobile
 		private static void Apply(bool tell)
 		{
 			bool mouse = Mouse, keyboard = Keyboard;
-			if (announced && mouse == lastMouse && keyboard == lastKeyboard)
+			if (announced && mouse == lastAppliedMouse && keyboard == lastAppliedKeyboard)
 			{
 				return;
 			}
 			bool first = !announced;
 			announced = true;
-			bool wasMouse = lastMouse;
-			lastMouse = mouse;
-			lastKeyboard = keyboard;
-			Console.WriteLine("[mobile] input: " + (mouse ? "the game's mouse handling" : "touch") + ", " + (keyboard ? "the game's keyboard handling" : "touch keyboard") + " (" + setting + "; devices: " + (devices.Length > 0 ? devices : "none") + ")");
+			bool wasMouse = lastAppliedMouse;
+			string source = Source();
+			lastAppliedMouse = mouse;
+			lastAppliedKeyboard = keyboard;
+			Console.WriteLine("[mobile] input: " + (mouse ? "the game's mouse handling" : "touch") + ", " + (keyboard ? "the game's keyboard handling" : "touch keyboard") + " (" + setting + "; " + source + ")");
 			Interface.KeyboardModeChanged(keyboard);
 			if (tell && !first && setting == Auto && mouse != wasMouse)
 			{
 				Tell(mouse);
 			}
+		}
+
+		private static string Source()
+		{
+			if (UsesLastInput)
+			{
+				if (lastTouch >= lastMouse && lastTouch >= lastKeyboard) return "last input: touch";
+				if (lastMouse >= lastKeyboard) return "last input: mouse";
+				return "last input: keyboard";
+			}
+			return devices.Length > 0 ? "devices: " + devices : "devices: none";
 		}
 
 		private static void Tell(bool mouse)
@@ -184,8 +234,8 @@ namespace PortMobile
 				if (Current.ProgramState == ProgramState.Playing || Current.ProgramState == ProgramState.Entry)
 				{
 					Messages.Message(Texts.Chinese
-						? (mouse ? "接入了鼠标：改用电脑版的键鼠操作（设置 → 界面 →“操作方式”可以改）" : "鼠标已断开：改回触屏操作")
-						: (mouse ? "A mouse is connected: the PC's mouse and keyboard handling (Options → Interface, \"Input\")" : "The mouse is gone: touch handling again"), MessageTypeDefOf.SilentInput, false);
+						? (mouse ? "键鼠输入：改用电脑版的键鼠操作（设置 → 界面 →“操作方式”可以改）" : "触屏输入：改回触屏操作")
+						: (mouse ? "Mouse input: the PC's mouse and keyboard handling (Options → Interface, \"Input\")" : "Touch input: touch handling again"), MessageTypeDefOf.SilentInput, false);
 				}
 			}
 			catch (Exception e)
@@ -219,8 +269,8 @@ namespace PortMobile
 		{
 			string shown = setting == Auto ? Name(Auto) + (Texts.Chinese ? "（现在：" + Now() + "）" : " (now: " + Now() + ")") : Name(setting);
 			if (listing.ButtonTextLabeledPct(Texts.Chinese ? "操作方式" : "Input", shown, 0.6f, TextAnchor.MiddleLeft, null, Texts.Chinese
-				? "自动：接入鼠标时用电脑版的鼠标操作（悬停显示提示、点击直接放置建筑和选降落点、不出确定按钮、菜单行距同电脑版、不显示屏幕上的左键右键），接入键盘时用电脑版的键盘操作（输入框不强制弹出屏幕键盘、搜索框打开就能直接打字、隐藏自定义按键盘）；拔掉后自动改回触屏操作。手指照样可以点、拖地图、双指缩放。\n触屏：始终按触屏操作。\n键鼠：始终按键鼠操作。" + (devices.Length > 0 ? "\n\n现在接着的：" + devices : "\n\n现在没有接鼠标或键盘。")
-				: "Automatic: with a mouse connected the PC's mouse handling (tooltips under the pointer, a click places a building or a landing spot at once, no confirm buttons, the PC's menu spacing, no on-screen mouse buttons); with a keyboard connected the PC's keyboard handling (no forced soft keyboard, search boxes take typing at once, no key wheel); back to touch when they are gone. Fingers still tap, drag the map and pinch.\nTouch: always touch.\nMouse and keyboard: always the PC's." + (devices.Length > 0 ? "\n\nConnected now: " + devices : "\n\nNo mouse or keyboard is connected now.")))
+				? "自动：按最近一次真实输入切换。手指碰屏幕回到触屏操作；鼠标或触控板操作用电脑版的鼠标处理（悬停提示、点击直接放置、菜单行距同电脑版、不显示屏幕左右键）；硬件键盘操作用电脑版的键盘处理（不强制软键盘、隐藏自定义键盘）。手指照样可以点、拖地图、双指缩放。\n触屏：始终按触屏操作。\n键鼠：始终按键鼠操作。" + (devices.Length > 0 ? "\n\n现在接着的：" + devices : "")
+				: "Automatic: the latest real input wins. A finger returns to touch handling; a mouse or trackpad uses the PC's mouse handling (tooltips, direct placement, PC menu spacing, no on-screen mouse buttons); a hardware key uses the PC's keyboard handling (no forced soft keyboard, no custom keyboard). Fingers still tap, drag the map and pinch.\nTouch: always touch.\nMouse and keyboard: always the PC's." + (devices.Length > 0 ? "\n\nConnected now: " + devices : "")))
 			{
 				var choices = new List<FloatMenuOption>();
 				foreach (string value in new[] { Auto, TouchOnly, MouseAndKeys })
