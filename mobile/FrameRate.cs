@@ -62,6 +62,9 @@ namespace PortMobile
 		private static int displayRate;
 		private static float displayAskedAt = -10f;
 		private static int preferred;
+		// iOS: the engine's own cap is held this much above the limit (Backstop).
+		private const int BackstopAbove = 2;
+		private static int lastEngineCap = -1;
 
 		/// <summary>The display's refresh rate, asked at most once a second (0: not known).</summary>
 		private static int DisplayRate()
@@ -146,6 +149,10 @@ namespace PortMobile
 			catch (Exception e)
 			{
 				Console.WriteLine("[mobile] frame rate options not installed: " + e);
+			}
+			if (OperatingSystem.IsIOS())
+			{
+				InstallBackstop(harmony);
 			}
 		}
 
@@ -254,7 +261,8 @@ namespace PortMobile
 			// iOS: the engine's own present pacing adds SleepUntil(PresentAt) in the render thread, which stacks
 			// with FIFO vsync to double the frame time (work 0.6 ms + throttle 32 ms = 33 ms = 30 fps). Setting
 			// targetFrameRate to -1 makes _frameRateCapIsFifoSafetyNet true: NextPresentTime returns 0, the
-			// render thread skips PaceToPresentTime, and FifoCapEngaged lets vsync do the pacing alone.
+			// render thread skips PaceToPresentTime, and FifoCapEngaged lets vsync do the pacing alone. The cap
+			// that net uses is the option's rate (Backstop), not the monitor's.
 			int toldTarget = OperatingSystem.IsIOS() ? -1 : limit;
 			if (Application.targetFrameRate != toldTarget)
 			{
@@ -304,6 +312,48 @@ namespace PortMobile
 			catch (Exception e)
 			{
 				Console.WriteLine("[mobile] display link frame rate not set: " + e);
+			}
+		}
+
+		/// <summary>
+		/// iOS: with targetFrameRate at -1 the engine's only rate limit is its FIFO safety net, whose number is the
+		/// monitor's rate (120 on a ProMotion iPhone) while the display link is told the option's rate (60). In a state
+		/// where the loop runs free (loading screens: pending work wakes the run loop at once, the display link does not
+		/// pace it) it spun at 124-220 frames a second for nothing (0.4.68, work ~0 ms, throttle and backlog 0). The net
+		/// keeps its meaning here, only its number becomes the option's rate, a little above it: a frame the display link
+		/// paces at the limit always finds the net's deadline passed, so the two never wait on top of each other, and a
+		/// loop running free is held to limit + 2. The flag that keeps present pacing off is computed before the return
+		/// and is not touched. ResolveFrameRateCap is large, so it is not the kind of method the JIT copies into its
+		/// callers; the first line it logs says whether that holds (no line: it was copied in, pick another place).
+		/// </summary>
+		private static void InstallBackstop(Harmony harmony)
+		{
+			try
+			{
+				MethodInfo resolve = AccessTools.Method(typeof(Waylith.EngineApplication), "ResolveFrameRateCap");
+				if (resolve == null)
+				{
+					Console.WriteLine("[mobile] frame rate: iOS backstop not installed: EngineApplication.ResolveFrameRateCap is not there; the loop keeps the engine's own cap");
+					return;
+				}
+				harmony.Patch(resolve, postfix: new HarmonyMethod(typeof(FrameRate), nameof(Backstop)));
+				Console.WriteLine("[mobile] frame rate: iOS backstop installed (the engine's cap held to the option's rate + " + BackstopAbove + ")");
+			}
+			catch (Exception e)
+			{
+				Console.WriteLine("[mobile] frame rate: iOS backstop not installed: " + e.Message);
+			}
+		}
+
+		/// <summary>Postfix of EngineApplication.ResolveFrameRateCap: the option's rate, a little above it, for whatever the engine answered.</summary>
+		public static void Backstop(ref int __result)
+		{
+			int engineCap = __result;
+			__result = limit + BackstopAbove;
+			if (engineCap != lastEngineCap)
+			{
+				lastEngineCap = engineCap;
+				Console.WriteLine("[mobile] frame rate: iOS backstop: the engine's cap " + engineCap + " fps held to " + __result + " fps (the display link paces at " + limit + ")");
 			}
 		}
 

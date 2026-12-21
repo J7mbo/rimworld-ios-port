@@ -649,7 +649,6 @@ internal static class StartupHook
 		{
 			PretendProcessPath();
 			LimitGraphicsMemory();
-			DropAtlasCacheIfAsked();
 			MoveBackslashNames();
 			MakeHomeFolders();
 			// Before the first patch: the order in which Harmony's replacements are put in, for PortMobile's InlineGuard.
@@ -663,6 +662,9 @@ internal static class StartupHook
 			}
 			// iOS 的中文/符号回退字体也靠它（IosFonts）：引擎在 iOS 上走 Linux 族名分支却找不到任何系统字体目录。
 			PortHooks.AndroidFonts.Start();
+			// Both platforms (iOS since 0.4.70): PortMobile.AtlasCheck tells the player that a cached atlas page with
+			// missing textures is rebuilt at the next start, and leaves the note for this; on iOS nothing read it before.
+			DropAtlasCacheIfAsked();
 			if (android)
 			{
 				// Mods' asset bundles name their assets after the Workshop folder the PC has, which a mod's folder here may not be.
@@ -750,20 +752,36 @@ internal static class StartupHook
 	/// (TextureCache/atlas-rebuild.txt says which): the cached pages (TextureCache/v*/*/pages.*.zip) are deleted before
 	/// the engine opens them, so that this start bakes every atlas again from its textures. The pages are baked before
 	/// PortMobile loads, so it cannot do this itself.
+	/// iOS: the engine's cache root there is not the Linux one (RimWorldWaylith.Bootstrap.ResolvePersistentDataRoot takes
+	/// its Windows branch: GetLocalAppDataLow, which setup rewrites to Documents/AppData/LocalLow; without -savedatafolder
+	/// the cache root is that path, see IosTextureCache). Derived here because this runs before the engine configures
+	/// its paths; the line logged says where it looked, so a wrong guess shows in the first log.
 	/// </summary>
 	private static void DropAtlasCacheIfAsked()
 	{
 		try
 		{
-			string home = Environment.GetEnvironmentVariable("HOME");
-			if (string.IsNullOrEmpty(home))
+			string cache;
+			if (OperatingSystem.IsIOS())
 			{
-				return;
+				cache = IosTextureCache();
 			}
-			string cache = Path.Combine(home, "unity3d", "Ludeon Studios", "RimWorld by Ludeon Studios", "TextureCache");
+			else
+			{
+				string home = Environment.GetEnvironmentVariable("HOME");
+				if (string.IsNullOrEmpty(home))
+				{
+					return;
+				}
+				cache = Path.Combine(home, "unity3d", "Ludeon Studios", "RimWorld by Ludeon Studios", "TextureCache");
+			}
 			string flag = Path.Combine(cache, "atlas-rebuild.txt");
 			if (!File.Exists(flag))
 			{
+				if (OperatingSystem.IsIOS())
+				{
+					Console.WriteLine("[port17] atlas cache (iOS): no rebuild asked for in " + cache);
+				}
 				return;
 			}
 			int deleted = 0;
@@ -784,6 +802,16 @@ internal static class StartupHook
 		{
 			Console.WriteLine("[port17] atlas cache not dropped: " + e.Message);
 		}
+	}
+
+	/// <summary>
+	/// iOS: where the engine's TextureCache is, as RimWorldWaylith.Bootstrap.ResolvePersistentDataRoot works it out there
+	/// (build/decomp/waylith-5041/RimWorld.decompiled.cs: GetLocalAppDataLow + "Ludeon Studios" + "RimWorld by Ludeon Studios"),
+	/// with setup's rewrite of "AppData" to "Documents/AppData" (setup/Setup.cs, PersistentDataUnderDocuments).
+	/// </summary>
+	private static string IosTextureCache()
+	{
+		return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Documents", "AppData", "LocalLow", "Ludeon Studios", "RimWorld by Ludeon Studios", "TextureCache");
 	}
 
 	/// <summary>

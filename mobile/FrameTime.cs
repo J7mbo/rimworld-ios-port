@@ -17,6 +17,12 @@ namespace PortMobile
 	///   throttle median 20.9, 99% 21.0; backlog median 16.5, max 16.8; cap 60 fps from game ...; pacing true
 	/// A work median near 33 ms means the main thread is the limit; a throttle/backlog median near 16 ms means the render
 	/// thread (or the GPU behind it) is the limit.
+	///
+	/// The backlog wait is measured where the engine waits for its render thread. Before 1.7.5041 that is
+	/// RenderThread.WaitForBacklogAtMost, which blocks; since 5041 the throttle only asks WakeProducerWhenBacklogAtMost,
+	/// and a true answer hands the wait to the platform's event loop (PaceLoop(WaitForEvents)), which the render thread's
+	/// wake ends by running the next frame: the wait is measured from that answer to the next frame's start. 0.4.66-0.4.69
+	/// looked for the old name only, got null, and every patch after it was never put in (render 0.0 ms on 5041).
 	/// </summary>
 	internal static class FrameTime
 	{
@@ -50,9 +56,23 @@ namespace PortMobile
 					prefix: new HarmonyMethod(typeof(FrameTime), nameof(BeforeThrottle)),
 					postfix: new HarmonyMethod(typeof(FrameTime), nameof(AfterThrottle)));
 				Type renderThread = AccessTools.TypeByName("Waylith.Rendering.RenderThread");
-				harmony.Patch(AccessTools.Method(renderThread, "WaitForBacklogAtMost"),
-					prefix: new HarmonyMethod(typeof(FrameTime), nameof(BeforeBacklog)),
-					postfix: new HarmonyMethod(typeof(FrameTime), nameof(AfterBacklog)));
+				MethodInfo backlog = AccessTools.Method(renderThread, "WaitForBacklogAtMost");
+				if (backlog != null)
+				{
+					harmony.Patch(backlog,
+						prefix: new HarmonyMethod(typeof(FrameTime), nameof(BeforeBacklog)),
+						postfix: new HarmonyMethod(typeof(FrameTime), nameof(AfterBacklog)));
+				}
+				else
+				{
+					MethodInfo wake = AccessTools.Method(renderThread, "WakeProducerWhenBacklogAtMost");
+					if (wake == null)
+					{
+						throw new InvalidOperationException("RenderThread has neither WaitForBacklogAtMost nor WakeProducerWhenBacklogAtMost");
+					}
+					harmony.Patch(wake, postfix: new HarmonyMethod(typeof(FrameTime), nameof(AfterBacklogWake)));
+					Console.WriteLine("[mobile] frame time: the backlog wait is the platform's (1.7.5041 and later), measured to the next frame's start");
+				}
 				harmony.Patch(AccessTools.Method(renderThread, "RenderFrame"),
 					prefix: new HarmonyMethod(typeof(FrameTime), nameof(BeforeRenderFrame)),
 					postfix: new HarmonyMethod(typeof(FrameTime), nameof(AfterRenderFrame)));
@@ -82,6 +102,13 @@ namespace PortMobile
 		{
 			if (!inFrame)
 			{
+				// 1.7.5041 and later: the wait handed to the platform ended with this frame.
+				if (backlogStart != 0)
+				{
+					Interlocked.Add(ref backlogTicks, Stopwatch.GetTimestamp() - backlogStart);
+					Interlocked.Increment(ref backlogCount);
+					backlogStart = 0;
+				}
 				frameStart = Stopwatch.GetTimestamp();
 				inFrame = true;
 				throttleSeen = false;
@@ -129,6 +156,15 @@ namespace PortMobile
 					if (seen == oldMax) break;
 					oldMax = seen;
 				}
+			}
+		}
+
+		/// <summary>Postfix of RenderThread.WakeProducerWhenBacklogAtMost (1.7.5041 and later): true means the loop now waits for the render thread.</summary>
+		public static void AfterBacklogWake(bool __result)
+		{
+			if (__result && Environment.CurrentManagedThreadId == mainThread)
+			{
+				backlogStart = Stopwatch.GetTimestamp();
 			}
 		}
 
