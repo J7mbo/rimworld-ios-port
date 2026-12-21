@@ -48,6 +48,12 @@ namespace PortWorkshop
 		// with the remembered token or not at all (no QR code; a token Steam does not take stays, for the window to try),
 		// and gives the connection up when it is done (EndCheck), unless the window uses it.
 		private static volatile bool checking;
+		// The playing lease (0.4.71): the option "在 Steam 上计时" is on (its file in the private folder) and a sign-in is
+		// remembered. The connection is then kept for the run, and once signed in Steam is told the account plays RimWorld
+		// (ClientGamesPlayed), which is what it counts as playtime. Started at every visit of the main menu without the
+		// window (Entry.StartPlaying), or switched by the window's checkbox (SetPlaying). No sign-in is asked for here.
+		private static volatile bool playing, playingDeclared;
+		private static readonly object playingGate = new object();
 		// Why the update check's sign-in did not come, for its line in the log.
 		private static volatile string refusal;
 		// Set when this side ends the connection (Stop, EndCheck): a window opened again before the end has come finds
@@ -212,7 +218,8 @@ namespace PortWorkshop
 		public static void Start()
 		{
 			wanted = true;
-			Log("window opened; a sign-in is remembered: " + (TryReadLogin(out _, out _) ? "yes" : "no"));
+			playing = PlayingFlag();
+			Log("window opened; a sign-in is remembered: " + (TryReadLogin(out _, out _) ? "yes" : "no") + ", the playing option is " + (playing ? "on" : "off"));
 			Connect();
 			// Connected by the update check, which found no sign-in to use and asks for none: the window offers one.
 			if (connected && State == SessionState.SignedOut && authCancel == null)
@@ -245,6 +252,7 @@ namespace PortWorkshop
 					manager.Subscribe<SteamClient.DisconnectedCallback>(OnDisconnected);
 					manager.Subscribe<SteamUser.LoggedOnCallback>(OnLoggedOn);
 					manager.Subscribe<SteamUser.LoggedOffCallback>(OnLoggedOff);
+					manager.Subscribe<SteamUser.PlayingSessionStateCallback>(OnPlayingSession);
 					pump = new Thread(() =>
 					{
 						while (true)
@@ -270,15 +278,12 @@ namespace PortWorkshop
 			}
 		}
 
-		/// <summary>Disconnects (the remembered sign-in stays), unless the update check still uses the connection.</summary>
+		/// <summary>Disconnects (the remembered sign-in stays), unless the update check or the playing lease still uses the connection.</summary>
 		public static void Stop()
 		{
 			wanted = false;
 			CancelAuth();
-			if (client != null && connected && !checking)
-			{
-				Disconnect();
-			}
+			LetGo();
 		}
 
 		private static void Disconnect()
@@ -287,15 +292,29 @@ namespace PortWorkshop
 			client.Disconnect();
 		}
 
+		/// <summary>
+		/// The window (Stop) or the update check (EndCheck) is done with the connection: it goes, unless the other still
+		/// uses it or the playing lease does. The lease needs a signed-in session: one without a sign-in has nothing to
+		/// declare, and the next visit of the main menu or the window's checkbox starts it again.
+		/// </summary>
+		private static void LetGo()
+		{
+			if (!wanted && !checking && client != null && connected && !PlayingHasSignIn)
+			{
+				Disconnect();
+			}
+		}
+
 		private static void OnConnected(SteamClient.ConnectedCallback callback)
 		{
 			connected = true;
 			Message = "";
 			Log("connected");
-			if (!wanted && !checking)
+			if (!wanted && !checking && !PlayingHasSignIn)
 			{
 				// The window was closed while the connection was being made (the first one from China takes about 45 s), or
-				// the update check stopped waiting for it: nobody needs it now, and signed in it would stay for the run.
+				// the update check stopped waiting for it, and no lease holds it: nobody needs it now, and signed in it would
+				// stay for the run.
 				Disconnect();
 				return;
 			}
@@ -307,10 +326,14 @@ namespace PortWorkshop
 			else
 			{
 				State = SessionState.SignedOut;
-				// Without the window (the update check alone) no sign-in is asked for.
+				// Without the window (the update check or the lease alone) no sign-in is asked for.
 				if (wanted)
 				{
 					StartQr();
+				}
+				else if (!checking)
+				{
+					Disconnect();
 				}
 			}
 		}
@@ -318,17 +341,18 @@ namespace PortWorkshop
 		private static void OnDisconnected(SteamClient.DisconnectedCallback callback)
 		{
 			connected = false;
+			playingDeclared = false;
 			bool asked = endAsked;
 			endAsked = false;
 			CancelAuth();
 			Log("disconnected" + (callback.UserInitiated ? " (asked for)" : ""));
-			if ((wanted || checking) && logOnElsewhere)
+			if ((wanted || checking || playing) && logOnElsewhere)
 			{
 				logOnElsewhere = false;
 				State = SessionState.Connecting;
 				Task.Delay(1000).ContinueWith(_ => ConnectAgain());
 			}
-			else if (wanted && !callback.UserInitiated)
+			else if ((wanted || PlayingHasSignIn) && !callback.UserInitiated)
 			{
 				State = SessionState.Connecting;
 				Message = Texts.Say("和 Steam 的连接断了，正在重连……", "The connection to Steam was lost, reconnecting...");
@@ -337,7 +361,8 @@ namespace PortWorkshop
 			else if (wanted && asked)
 			{
 				// Ended for a window that was closed (or by the update check, done), and wanted by one opened before the end
-				// came: without this the new window stayed at "connecting" for good.
+				// came: without this the new window stayed at "connecting" for good. The lease does not join this: a sign-in
+				// Steam refused ends in a disconnect here, which must not connect again at once.
 				State = SessionState.Connecting;
 				Message = "";
 				client.Connect();
@@ -350,7 +375,7 @@ namespace PortWorkshop
 
 		/// <summary>
 		/// The end of the wait before connecting again (to another server after TryAnotherCM, or after a lost connection):
-		/// connects if the window or the update check still wants the connection, else the session goes off. It was at
+		/// connects if the window, the update check or the playing lease still wants the connection, else the session goes off. It was at
 		/// Connecting with no attempt under way, and Connect makes none while it is at Connecting: a window closed during
 		/// the wait and opened later stayed at "connecting" for good, and an update check waited out its patience for
 		/// nothing.
@@ -365,7 +390,7 @@ namespace PortWorkshop
 				{
 					return;
 				}
-				if (wanted || checking)
+				if (wanted || checking || PlayingHasSignIn)
 				{
 					client.Connect();
 				}
@@ -387,6 +412,10 @@ namespace PortWorkshop
 				// The account's number, not its name: the name is half of what signs in, and this log goes out with crash
 				// reports and the logs players export (the update check signs in once a day, without the window).
 				Log("signed in (account " + client.SteamID.AccountID + ", cell " + cellId + ")");
+				if (playing)
+				{
+					DeclarePlaying();
+				}
 				return;
 			}
 			Log("sign-in refused: " + callback.Result + " / " + callback.ExtendedResult);
@@ -404,10 +433,16 @@ namespace PortWorkshop
 			if (!wanted)
 			{
 				// The update check alone: nothing is shown, and the token stays. The window tries it again when the player
-				// opens it, with its own tries on other servers, and drops it then if Steam still does not take it.
+				// opens it, with its own tries on other servers, and drops it then if Steam still does not take it. Without
+				// the check either (the playing lease alone) the connection has nothing left to do: it goes, and the next
+				// visit of the main menu or the window tries the token again.
 				logOnAttempts = 0;
 				Account = "";
 				State = SessionState.SignedOut;
+				if (!checking)
+				{
+					Disconnect();
+				}
 				return;
 			}
 			// A remembered token that no longer works (expired, revoked, the password changed): it goes.
@@ -441,6 +476,7 @@ namespace PortWorkshop
 		{
 			Log("signed off by Steam: " + callback.Result);
 			refusal = "signed off by Steam (" + callback.Result + ")";
+			playingDeclared = false;
 			State = SessionState.SignedOut;
 			Message = Texts.Say("Steam 让这次登录下线了（" + callback.Result + "）。", "Steam signed this session off (" + callback.Result + ").");
 		}
@@ -577,6 +613,7 @@ namespace PortWorkshop
 			Log("signed out; the remembered sign-in is deleted");
 			DeleteLogin();
 			Account = "";
+			playingDeclared = false;
 			if (connected)
 			{
 				user.LogOff();
@@ -668,6 +705,149 @@ namespace PortWorkshop
 			}
 		}
 
+		// ---- the playing lease ----
+
+		private static string PlayingFile => Path.Combine(PrivateDir, "playing");
+
+		/// <summary>The option "在 Steam 上计时" is on when its file is there: beside the sign-in, so it survives updates.</summary>
+		private static bool PlayingFlag()
+		{
+			try
+			{
+				return File.Exists(PlayingFile);
+			}
+			catch (Exception e)
+			{
+				Log("the playing option could not be read: " + e.Message);
+				return false;
+			}
+		}
+
+		/// <summary>The option is on: what the window's checkbox shows.</summary>
+		public static bool Playing => playing;
+
+		/// <summary>Steam has been told, on this connection, that the account plays RimWorld: the window shows it as counting.</summary>
+		public static bool PlayingDeclared => playingDeclared;
+
+		/// <summary>
+		/// The lease can use a connection: the option is on and a sign-in is remembered, so it can sign in by itself. What
+		/// the reconnects and the keeping of the connection go by; a lease without a sign-in asks for none.
+		/// </summary>
+		private static bool PlayingHasSignIn => playing && TryReadLogin(out _, out _);
+
+		/// <summary>
+		/// The lease at the main menu (Entry.StartPlaying): with the option on and a sign-in remembered, connected if need be
+		/// and signed in with the remembered token, without a word on the screen, and kept for the run: once signed in, and
+		/// again after every reconnect, Steam is told the account plays RimWorld. No sign-in is asked for: one not remembered
+		/// is logged and left to the window.
+		/// </summary>
+		public static void StartPlaying()
+		{
+			playing = PlayingFlag();
+			if (!playing)
+			{
+				return;
+			}
+			if (!TryReadLogin(out _, out _))
+			{
+				Log("playing: the option is on, but no sign-in is remembered, nothing is declared");
+				return;
+			}
+			Log("playing: the option is on, the session is kept for the run");
+			Connect();
+			DeclarePlaying();
+		}
+
+		/// <summary>
+		/// The window's checkbox: the option goes to its file. On, Steam is told at once if signed in (else at the sign-in);
+		/// off, Steam is told the account plays nothing, and the connection goes if nobody else uses it.
+		/// </summary>
+		public static void SetPlaying(bool on)
+		{
+			playing = on;
+			try
+			{
+				if (on)
+				{
+					File.WriteAllText(PlayingFile, "1");
+				}
+				else if (File.Exists(PlayingFile))
+				{
+					File.Delete(PlayingFile);
+				}
+			}
+			catch (Exception e)
+			{
+				Log("the playing option could not be kept: " + e.Message);
+			}
+			Log(on ? "playing: on" : "playing: off");
+			if (on)
+			{
+				DeclarePlaying();
+			}
+			else
+			{
+				ClearPlaying();
+				LetGo();
+			}
+		}
+
+		/// <summary>
+		/// ClientGamesPlayed with RimWorld, as the Steam client sends it for a game it runs: the server counts the time from
+		/// it. Nothing while declared already, or not signed in. SteamKit2 has no higher call for it (ASF sends this message
+		/// itself too).
+		/// </summary>
+		private static void DeclarePlaying()
+		{
+			lock (playingGate)
+			{
+				if (!playing || !connected || State != SessionState.Online || playingDeclared)
+				{
+					return;
+				}
+				var body = new CMsgClientGamesPlayed();
+				body.games_played.Add(new CMsgClientGamesPlayed.GamePlayed { game_id = App });
+				client.Send(new ClientMsgProtobuf<CMsgClientGamesPlayed>(EMsg.ClientGamesPlayed) { Body = body });
+				playingDeclared = true;
+				Log("Steam is told the account plays " + App + "; it counts the time");
+			}
+		}
+
+		private static void ClearPlaying()
+		{
+			lock (playingGate)
+			{
+				if (!connected || !playingDeclared)
+				{
+					playingDeclared = false;
+					return;
+				}
+				client.Send(new ClientMsgProtobuf<CMsgClientGamesPlayed>(EMsg.ClientGamesPlayed) { Body = new CMsgClientGamesPlayed() });
+				playingDeclared = false;
+				Log("Steam is told the account plays nothing");
+			}
+		}
+
+		/// <summary>
+		/// Steam's word on who plays: blocked while another session of the account plays (the PC's client with RimWorld started
+		/// there, which then has the time), declared again once it is not, as long as the lease is on.
+		/// </summary>
+		private static void OnPlayingSession(SteamUser.PlayingSessionStateCallback callback)
+		{
+			if (callback.PlayingBlocked)
+			{
+				if (playingDeclared)
+				{
+					Log("playing blocked by another session (app " + callback.PlayingAppID + "), Steam counts that one");
+				}
+				playingDeclared = false;
+			}
+			else
+			{
+				DeclarePlaying();
+			}
+		}
+
 		// ---- the update check ----
 
 		/// <summary>
@@ -700,14 +880,11 @@ namespace PortWorkshop
 			}
 		}
 
-		/// <summary>The update check is done with the connection: it goes, unless the window uses it.</summary>
+		/// <summary>The update check is done with the connection: it goes, unless the window or the playing lease uses it.</summary>
 		public static void EndCheck()
 		{
 			checking = false;
-			if (!wanted && client != null && connected)
-			{
-				Disconnect();
-			}
+			LetGo();
 		}
 
 		// ---- what the downloads need ----

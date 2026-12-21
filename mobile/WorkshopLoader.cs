@@ -60,12 +60,12 @@ namespace PortMobile
 		}
 
 		/// <summary>
-		/// Whether a Steam sign-in is remembered: PortWorkshop's Session keeps the token Steam gave in the app's private
-		/// files (Android: /data/data/(package)/files/steam/login; iOS: Library/Application Support/Port17/steam/login),
-		/// and only with it can the update check sign in by itself. Looked at here, so that the Workshop stays unloaded
-		/// for a player who never signed in.
+		/// A file of PortWorkshop's private folder (Android: /data/data/(package)/files/steam; iOS: Library/Application
+		/// Support/Port17/steam, then 0.4.38's Documents/steam, which Session moves on first use), looked at here without
+		/// loading PortWorkshop and its dependencies, so that the Workshop stays unloaded for a player who never signed in.
+		/// Null when there is none.
 		/// </summary>
-		private static bool SignInRemembered()
+		private static string PrivateFile(string name)
 		{
 			try
 			{
@@ -73,22 +73,41 @@ namespace PortMobile
 				{
 					// Session.PrivateDir, read without loading PortWorkshop and its dependencies.
 					string home = IosHome();
-					if (!string.IsNullOrEmpty(home) && home != "/" &&
-						File.Exists(Path.Combine(home, "Library", "Application Support", "Port17", "steam", "login")))
+					if (!string.IsNullOrEmpty(home) && home != "/")
 					{
-						return true;
+						string file = Path.Combine(home, "Library", "Application Support", "Port17", "steam", name);
+						if (File.Exists(file))
+						{
+							return file;
+						}
 					}
 					// 0.4.38's location, before the token moved out of Documents; Session moves it on first use.
-					string files = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, ".."));
-					return File.Exists(Path.Combine(files, "steam", "login"));
+					string legacy = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "steam", name));
+					return File.Exists(legacy) ? legacy : null;
 				}
 				string package = File.ReadAllText("/proc/self/cmdline").Split('\0')[0].Trim();
-				return File.Exists(Path.Combine("/data/data", package, "files", "steam", "login"));
+				string path = Path.Combine("/data/data", package, "files", "steam", name);
+				return File.Exists(path) ? path : null;
 			}
 			catch (Exception)
 			{
-				return false;
+				return null;
 			}
+		}
+
+		/// <summary>
+		/// Whether a Steam sign-in is remembered: PortWorkshop's Session keeps the token Steam gave in its private folder,
+		/// and only with it can the update check, or the playing lease, sign in by itself.
+		/// </summary>
+		private static bool SignInRemembered()
+		{
+			return PrivateFile("login") != null;
+		}
+
+		/// <summary>Whether the Workshop window's option "在 Steam 上计时" is on (Session.SetPlaying keeps its file beside the sign-in).</summary>
+		private static bool PlayingOn()
+		{
+			return PrivateFile("playing") != null;
 		}
 
 		// Session.IosHome: the game folder is <HOME>/Documents/game, possibly one wrapper deep, or
@@ -140,6 +159,35 @@ namespace PortMobile
 			{
 				Exception inner = e is TargetInvocationException && e.InnerException != null ? e.InnerException : e;
 				Console.WriteLine("[mobile] workshop: no update check: " + inner.Message);
+			}
+		}
+
+		/// <summary>
+		/// On a worker thread, when the main menu comes up (UpdateNotice): with the option "在 Steam 上计时" on and a sign-in
+		/// remembered, PortWorkshop keeps the session for the run and tells Steam the account plays RimWorld, which it counts
+		/// as playtime. Nothing on the screen.
+		/// </summary>
+		public static void StartPlaying()
+		{
+			if (!PlayingOn() || !SignInRemembered())
+			{
+				return;
+			}
+			try
+			{
+				// A PortWorkshop.dll from before the option (put on the phone by itself) has no lease.
+				MethodInfo start = Entry.GetMethod("StartPlaying", BindingFlags.Public | BindingFlags.Static);
+				if (start == null)
+				{
+					Console.WriteLine("[mobile] workshop: no playing lease, this PortWorkshop.dll has none");
+					return;
+				}
+				start.Invoke(null, null);
+			}
+			catch (Exception e)
+			{
+				Exception inner = e is TargetInvocationException && e.InnerException != null ? e.InnerException : e;
+				Console.WriteLine("[mobile] workshop: the playing lease could not start: " + inner.Message);
 			}
 		}
 

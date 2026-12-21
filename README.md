@@ -24,13 +24,13 @@ Tested on an iPad (M4, iOS 27).
 | Screen | Landscape only: the two landscape orientations flip with the device; portrait is not supported (it breaks the game's UI), and launching while holding the device upright still comes up in landscape |
 | Language | The game's own languages; a Simplified Chinese font and an emoji fallback font are bundled so that CJK text renders |
 | Mods | Load with the game, Harmony mods included; import a mod as a `.zip` or a folder; a community load-order rule set is shipped |
-| Steam Workshop | Sign in with your Steam account (QR code or password), browse your subscriptions, download and install mods |
+| Steam Workshop | Sign in with your Steam account (QR code or password), browse your subscriptions, download and install mods; with **Count on Steam** on, your playtime counts on Steam |
 | Saves | Import save files (`.rws`); back up saves and settings to a zip |
 
 ### Not there yet
 
 - **Every launch needs a JIT session.** iOS does not let an ordinary app create executable memory, so Port17 has to be started through StikDebug (see [Install](#install)). Opened the normal way it stops with a notice and the game does not start.
-- **No Steam integration.** Achievements and the other Steam features are unavailable; Steam is used only to download Workshop mods.
+- **Little Steam integration.** Achievements and the other Steam features are unavailable; Steam is used to download Workshop mods and, if you turn on **Count on Steam** in the Workshop window, to count your playtime.
 - **No file watchers.** Mods that wait for files to change are never notified.
 - **Memory.** iOS kills the app outright when it passes its memory limit. Since 0.4.45 the app keeps a memory ledger (see `port17-status.txt`) and the trimmer runs on iOS; since 0.4.46 it also trims on its own when the allowance left runs low (`mobile.txt`: `trimIosHeadroom`); since 0.4.47 a second lane walks the footprint down before that floor is ever reached on smaller (8 GB) devices (`trimIosGrowthMb`, active only under `trimIosDamperCeiling`). Long sessions with large mod lists are still untested.
 - **A few PC-only APIs are missing.** External programs cannot be started (links open in Safari instead); a mod that needs one of them may fail — report it with `coreclr-stderr.log`.
@@ -83,7 +83,7 @@ iOS gives an ordinary app no executable memory, and this runtime needs it for JI
 ### 5. Mods and saves
 
 - **Mods:** import a `.zip` or a folder through Port17, or use the Workshop window on the game's Mods screen.
-- **Workshop sign-in:** by QR code or password; a Steam Guard code is asked for when Steam requires it. The sign-in is kept in the app's private storage and survives updates. Neither your password nor the sign-in token is written to any log or export.
+- **Workshop sign-in:** by QR code or password; a Steam Guard code is asked for when Steam requires it. The sign-in is kept in the app's private storage and survives updates. Neither your password nor the sign-in token is written to any log or export. **Count on Steam** is off by default; turned on, every launch signs in with the remembered sign-in and tells Steam you are playing RimWorld for as long as the game is in the foreground.
 - **Saves:** `导出` shares a zip of your saves and settings together with the log files.
 
 ## Troubleshooting
@@ -96,7 +96,7 @@ Port17 keeps its logs in *Files → On My iPad/iPhone → Port17 → Documents*.
 | `coreclr-stderr.log` | Game and .NET runtime output — the last run only |
 | `engine-trace.log` | Engine timing marks, plus one line per memory warning and the session's memory peak |
 | `port17-status.txt` | One-line status of the last session: JIT arena, execution mode, and since 0.4.45 the memory footprint, the allowance left and its peak (`mem_*`) |
-| `port17-workshop.log` | Workshop sign-in, downloads and installs |
+| `port17-workshop.log` | Workshop sign-in, downloads and installs, and the playtime lease |
 | `prev-log/` (since 0.4.48) | The previous round: the same files as above plus `logs/`, moved aside at launch and dropped one launch later |
 
 When you report a problem, attach these files. For a black screen, start with `port17-ui.log` and `coreclr-stderr.log`.

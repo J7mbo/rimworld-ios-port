@@ -49,6 +49,16 @@ namespace PortWorkshop
 		}
 
 		/// <summary>
+		/// On a worker thread, when the main menu comes up (PortMobile.UpdateNotice, through WorkshopLoader): with the
+		/// option "在 Steam 上计时" on and a sign-in remembered, the session is kept for the run and tells Steam the account
+		/// plays RimWorld, which it counts as playtime. Nothing on the screen; a sign-in not remembered is left to the window.
+		/// </summary>
+		public static void StartPlaying()
+		{
+			Session.StartPlaying();
+		}
+
+		/// <summary>
 		/// On a worker thread, after the mod page deleted or imported mods (PortMobile.UpdateNotice, through WorkshopLoader):
 		/// the notice is told again which mods are still installed as the last check found them.
 		/// </summary>
@@ -317,6 +327,18 @@ namespace PortWorkshop
 				return;
 			}
 			y += 44f;
+			// The playing lease: on, Steam is told the account plays RimWorld while the game runs, and counts the time.
+			bool playing = Session.Playing;
+			Rect playingRect = new Rect(rect.x, y, rect.width - 170f, 30f);
+			Widgets.CheckboxLabeled(playingRect, Texts.Say("在 Steam 上计时", "Count on Steam") + (Session.PlayingDeclared ? Texts.Say("（计时中）", " (counting)") : ""), ref playing);
+			TooltipHandler.TipRegion(playingRect, Texts.Say(
+				"开着时，游戏运行期间保持 Steam 登录并声明正在玩 RimWorld，Steam 按这个累计游戏时长；关掉就停。\n每次打开游戏都会用记住的登录自动开始，不用打开这个窗口。在电脑上用 Steam 启动 RimWorld 时，电脑那边计时，这边等它退出后再继续。",
+				"While on, the Steam session stays signed in for as long as the game runs and says the account is playing RimWorld, which is what Steam counts as playtime; off stops it.\nEvery launch starts it again with the remembered sign-in, without this window. With RimWorld started from Steam on a PC, that one has the time and this one continues once it exits."));
+			if (playing != Session.Playing)
+			{
+				Session.SetPlaying(playing);
+			}
+			y += 34f;
 			links = Widgets.TextField(new Rect(rect.x, y, rect.width - 170f, 40f), links);
 			if (links.Length == 0)
 			{

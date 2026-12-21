@@ -21,6 +21,9 @@ namespace PortMobile
 	/// button, in the pane's column of links, where nothing else is (the pane is kept clear of a camera hole before this,
 	/// Cutout); the game draws no main menu while a window covers it, nor the notice then. Nothing is downloaded until the
 	/// player chooses to in the window.
+	/// The same visit starts the Workshop's playing lease (its window's option "在 Steam 上计时", off by default): with a
+	/// sign-in remembered, the session is kept for the run and tells Steam the account plays RimWorld, which it counts as
+	/// playtime. It does not depend on the check's option.
 	///
 	/// Options, interface page: "每天检查 mod 更新", on by default (mobile.txt workshopUpdates=0 switches it off).
 	/// </summary>
@@ -77,7 +80,7 @@ namespace PortMobile
 		/// still up a frame later, its check goes to a worker thread, where WorkshopLoader loads the Workshop only if a
 		/// sign-in is remembered. The menu's first frame can be its last: with -quicktest the entry UI's Init asks for the
 		/// play scene, which comes at the start of the next frame, and a check started in that frame ran through the quick
-		/// test's map generation.
+		/// test's map generation. The playing lease goes the same way, and whatever the check's option says.
 		/// </summary>
 		internal static void OnFrame()
 		{
@@ -97,7 +100,12 @@ namespace PortMobile
 			}
 			due = false;
 			upSince = -1;
-			if (!on || !ready)
+			if (!ready)
+			{
+				return;
+			}
+			ThreadPool.QueueUserWorkItem(_ => WorkshopLoader.StartPlaying());
+			if (!on)
 			{
 				return;
 			}
