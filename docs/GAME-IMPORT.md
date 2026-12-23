@@ -125,7 +125,11 @@ dotnet run --project scripts/patch-platform -- <game文件夹>
 
 然后开 Port17：自动安装（解压约十几秒，日志可见 `安装：…`）→ 引擎模式。
 
-JIT 路线要的 StikDebug 脚本随 IPA 一起打包（`build-ipa.sh` 6.08 → `Port17Host.app/stikdebug/`，启动器启动时同步到 `Documents/stikdebug/`）：开 Port17 后在启动器点「JIT 脚本」，分享面板里选 StikDebug 导入；或在 StikDebug 的导入入口从「文件 → 我的 iPad → Port17 → stikdebug」选 `rw17-jit26.js`。不需要电脑隔空投送。
+JIT 路线要的 StikDebug 脚本随 IPA 一起打包（`build-ipa.sh` 6.08 → `Port17Host.app/stikdebug/`，启动器启动时同步到 `Documents/stikdebug/`）。
+
+**LiveContainer（推荐，一键 JIT，0.4.72 起）**：IPA 打包时已经把当前包的 `rw17-jit26.js` 以 base64 写进 app bundle 根的 `LCAppInfo.plist`（`jitLaunchScriptJs` + `isJITNeeded=YES`），LC 第一次加载 app 就带着脚本。把 Port17 IPA 装进 LiveContainer 后**先普通打开一次**（不用开 JIT；没有游戏也能进启动器）让它按内容刷新；启动器「LC 一键 JIT」卡片显示「已配置，请关闭后从 LC 重新打开」。若 LiveContainer 已经打开过，**完全关闭 LiveContainer 再打开一次**，让它重新读 app 列表（旧内存模型可能没有脚本键）。之后在 LiveContainer 里长按 Port17 → **Settings → Launch with JIT** 打开（JIT Enabler 选 StikDebug），点 Run 即可：LC 会把脚本经 `stikjit://enable-jit?...&script-data=...` 交给 StikDebug，StikDebug 按 PID attach 并跑脚本，不再需要手动分享脚本或用 StikDebug 拉起 app。脚本随包更新时，下次普通启动会自动重写 base64。
+
+**SideStore 手动路线**：开 Port17 后在启动器点「JIT 脚本」，分享面板里选 StikDebug 导入；或在 StikDebug 的导入入口从「文件 → 我的 iPad → Port17 → stikdebug」选 `rw17-jit26.js`。不需要电脑隔空投送。
 
 ## 启动（引擎模式）
 

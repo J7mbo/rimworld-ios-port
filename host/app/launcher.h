@@ -36,4 +36,11 @@ void port17_launcher_note_clr_spent(void);
 // 断言按它决定要不要持有（引擎渲染进宿主 CAMetalLayer，GPU 后台窗口保护照旧）。
 BOOL port17_launcher_engine_running(void);
 
+// LiveContainer 一键 JIT：把随包 rw17-jit26.js 的 base64 写进 guest app bundle 根的
+// LCAppInfo.plist（jitLaunchScriptJs + isJITNeeded=YES）。LC 的「Launch with JIT」会把这个
+// base64 经 stikjit://enable-jit?...&script-data=... 交给 StikDebug，玩家不用再手动分享脚本。
+// 只在 LC 环境动手；非 LC 只落状态 lc_jit=not_lc，不写文件。返回需要上屏的说明
+// （nil = 非 LC / 已是最新，不重复刷日志）；状态同时落 port17-status.txt 的 lc_jit。
+NSString *port17_livecontainer_configure_jit(NSString *bundlePath, NSString *scriptPath);
+
 #endif

@@ -342,6 +342,27 @@ int main(int argc, char *argv[])
         BOOL diagHold = [fm fileExistsAtPath:port17_diag_hold_path()];
         if (diagHold)
             boot_log(@"诊断保持开着（port17-diag.on）——引擎与 setup 让路，直接启动器");
+
+        // LiveContainer 一键 JIT：必须在 JIT 门之前落 plist。LC 的「Launch with JIT」可能
+        // 在第一次启动就已打开；如果游戏目录就绪，下面的门会直接等调试器、启动器永远
+        // 不出现，启动器就没机会写 LCAppInfo.plist。这里是唯一调用点：内容比对，已配置
+        // 则静默；脚本随包升级后每次启动都会重新比对并重写。
+        NSString *lcNote = port17_livecontainer_configure_jit(
+            [NSBundle mainBundle].bundlePath,
+            [[NSBundle mainBundle].bundlePath stringByAppendingPathComponent:@"stikdebug/rw17-jit26.js"]);
+        if (lcNote.length)
+            boot_log(lcNote);
+        else {
+            // 构建时随包已带正确的 LCAppInfo.plist（6.081），函数会返回 nil/already。
+            // 普通启动（没有调试器）仍要让卡片提示「关闭后从 LC 重新打开」——LC 可能
+            // 已经把旧 app 模型读进内存，玩家需要完全退出 LC 再进一次才会重读 plist。
+            char lcStatus[32];
+            if (port17_status_get([NSHomeDirectory() UTF8String], "lc_jit", lcStatus, sizeof lcStatus)
+                && strcmp(lcStatus, "already") == 0
+                && port17_jit26_cs_debugged() != 1)
+                port17_status_set([NSHomeDirectory() UTF8String], "lc_jit", "configured");
+        }
+
         char gameDir[1024];
         if (!diagHold && port17_find_game(NSHomeDirectory().UTF8String, gameDir, sizeof gameDir) == 0) {
             NSString *gameNS = [NSString stringWithUTF8String:gameDir];
@@ -362,9 +383,12 @@ int main(int argc, char *argv[])
                                          : "skipped（无调试器）");
             if (arena != 1) {
                 boot_log(@"没有 JIT 竞技场——本版运行时在 iOS 27 上只能走 JIT 会话（解释器会话"
-                         @"同样需要可执行内存，0.3.3 起非 JIT 从未通过）。请经 StikDebug + "
-                         @"rw17-jit26.js 拉起本 app（脚本随包：启动器「JIT 脚本」或 文件 app → Port17 → stikdebug）；普通启动停在启动器，不硬闯引擎。");
-                append_log("⚠️ 本版需经 StikDebug + rw17-jit26.js 拉起（普通启动无竞技场，引擎不启动）");
+                         @"同样需要可执行内存，0.3.3 起非 JIT 从未通过）。LiveContainer：长按 app → "
+                         @"Settings → Launch with JIT（脚本自动写入 LCAppInfo.plist）；SideStore：经 StikDebug + "
+                         @"rw17-jit26.js 拉起（脚本随包：启动器「JIT 脚本」或 文件 app → Port17 → stikdebug）；"
+                         @"普通启动停在启动器，不硬闯引擎。");
+                append_log("⚠️ 本版需经 StikDebug + rw17-jit26.js 拉起，或 LiveContainer 里开 Launch with JIT"
+                           "（脚本已自动配置）；普通启动无竞技场，引擎不启动");
             }
             else if (!setupDone) {
                 boot_log(@"游戏文件是原件（没有改写戳）——先跑设备内 setup（安卓同款体验），完成后请重开 app");

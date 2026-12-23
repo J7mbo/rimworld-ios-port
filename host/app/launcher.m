@@ -18,6 +18,7 @@
 #include <dlfcn.h>
 #include <string.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <pthread.h>
 
 int triangle_main(void);
@@ -588,6 +589,61 @@ static void sync_stikdebug_scripts(void)
               (unsigned long)copied, (unsigned long)names.count]);
 }
 
+// LiveContainer 一键 JIT（Garden Launcher JIT 的做法）：guest app 自己把随包脚本的 base64
+// 写进 bundle 根的 LCAppInfo.plist。LC 的「Launch with JIT」会在启动时把这段 base64 经
+// stikjit://enable-jit?...&script-data=... 交给 StikDebug，StikDebug 按 PID attach 并跑脚本；
+// 玩家不再需要「JIT 脚本」分享面板，也不需要手动用 StikDebug 拉起 app。
+//
+// 只在 LC 环境动手：bundle 根有 LCAppInfo.plist，或 LC_HOME_PATH 在。非 LC 只落状态
+// lc_jit=not_lc，不写任何文件。内容比对：脚本没变且 isJITNeeded 已是 YES 就不动。
+NSString *port17_livecontainer_configure_jit(NSString *bundlePath, NSString *scriptPath)
+{
+    NSString *home = NSHomeDirectory();
+    NSString *lcInfoPath = [bundlePath stringByAppendingPathComponent:@"LCAppInfo.plist"];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    BOOL inLC = [fm fileExistsAtPath:lcInfoPath] || getenv("LC_HOME_PATH") != NULL;
+    if (!inLC) {
+        port17_status_set(home.UTF8String, "lc_jit", "not_lc");
+        return nil;
+    }
+    if (![fm fileExistsAtPath:lcInfoPath]) {
+        port17_status_set(home.UTF8String, "lc_jit", "failed:no_plist");
+        return [NSString stringWithFormat:
+                @"LC 一键 JIT 配置失败：LC 环境但找不到 %@（LC_HOME_PATH 在，bundle 根没有 LCAppInfo.plist）",
+                lcInfoPath];
+    }
+    NSData *script = [NSData dataWithContentsOfFile:scriptPath];
+    if (script.length == 0) {
+        port17_status_set(home.UTF8String, "lc_jit", "failed:no_script");
+        return [NSString stringWithFormat:
+                @"LC 一键 JIT 配置失败：读不到随包脚本 %@（build-ipa.sh 6.08 没跑？）",
+                scriptPath];
+    }
+    NSString *b64 = [script base64EncodedStringWithOptions:0];
+    NSDictionary *rawInfo = [NSDictionary dictionaryWithContentsOfFile:lcInfoPath];
+    NSMutableDictionary *info = rawInfo ? [rawInfo mutableCopy]
+                                        : [NSMutableDictionary dictionary];
+    NSString *existing = info[@"jitLaunchScriptJs"];
+    BOOL scriptCurrent = [existing isKindOfClass:[NSString class]] && [existing isEqualToString:b64];
+    id jitFlag = info[@"isJITNeeded"];
+    BOOL jitNeeded = jitFlag && [jitFlag respondsToSelector:@selector(boolValue)]
+                    && [jitFlag boolValue];
+    if (scriptCurrent && jitNeeded) {
+        port17_status_set(home.UTF8String, "lc_jit", "already");
+        return nil;
+    }
+    info[@"jitLaunchScriptJs"] = b64;
+    info[@"isJITNeeded"] = @YES;
+    if (![info writeToFile:lcInfoPath atomically:YES]) {
+        port17_status_set(home.UTF8String, "lc_jit", "failed:write");
+        return [NSString stringWithFormat:
+                @"LC 一键 JIT 配置失败：写不了 %@（权限/签名？）", lcInfoPath];
+    }
+    port17_status_set(home.UTF8String, "lc_jit", "configured");
+    return @"LiveContainer 一键 JIT 已配置：jitLaunchScriptJs + isJITNeeded 已写入 LCAppInfo.plist；"
+            @"请关闭后从 LC 重新打开（长按 app → Settings → Launch with JIT）";
+}
+
 @implementation LauncherVC
 
 - (void)viewDidLoad
@@ -678,9 +734,9 @@ static void sync_stikdebug_scripts(void)
     subtitle.text = [NSString stringWithFormat:@"v%@ · 启动器",
         [NSBundle mainBundle].infoDictionary[@"CFBundleShortVersionString"] ?: @"?"];
 
-    // ---- 状态卡片（五张：值由 refreshCards 填）----
+    // ---- 状态卡片（六张：值由 refreshCards 填）----
     NSArray *cardNames = @[@"执行模式（上次会话）", @"Setup v11 改写", @"Mod（上次会话）",
-                           @"上次引擎会话", @"本次实况"];
+                           @"上次引擎会话", @"本次实况", @"LC 一键 JIT"];
     NSMutableArray *cards = [NSMutableArray array];
     NSMutableArray *values = [NSMutableArray array];
     NSMutableArray *dots = [NSMutableArray array];
@@ -748,8 +804,9 @@ static void sync_stikdebug_scripts(void)
     foot.text = @"游戏就绪时打开 app 自动进引擎；本界面只在无游戏 / 未改写 / 诊断保持时"
                 @"出现——导入导出与诊断入口。\n"
                 @"卡片展示上次会话与本次实况；「日志」随时看全文（port17-ui.log）。\n"
-                @"JIT 需经 StikDebug 拉起：点「JIT 脚本」把 rw17-jit26.js 交给 StikDebug，"
-                "或 文件 → 我的 iPad → Port17 → stikdebug；解释器路线装完直接开。";
+                @"JIT：LiveContainer 里长按 app → Settings → Launch with JIT（脚本自动写入 "
+                "LCAppInfo.plist）；SideStore 手动路线：点「JIT 脚本」把 rw17-jit26.js 交给 "
+                "StikDebug，或 文件 → 我的 iPad → Port17 → stikdebug。";
     foot.textAlignment = NSTextAlignmentCenter;
 
     // ---- 列布局（s2arm place() 的收窄版：居中窄列，屏窄让安全区，放不下可滚）----
@@ -972,6 +1029,31 @@ static void sync_stikdebug_scripts(void)
            color:csdbg == 1 ? UIColor.systemGreenColor : nil
             text:[NSString stringWithFormat:@"%@｜%@", game ? @"游戏就位" : @"游戏不在", cs]];
 
+    // 6 LiveContainer 一键 JIT：本次启动的配置结果（lc_jit）
+    NSString *lc = port17_status_get(h, "lc_jit", v, sizeof v) ? @(v) : nil;
+    NSString *lcText = @"无记录";
+    UIColor *lcColor = nil;
+    if ([lc isEqualToString:@"configured"]) {
+        lcText = @"已配置，请关闭后从 LC 重新打开";
+        lcColor = UIColor.systemGreenColor;
+    } else if ([lc isEqualToString:@"already"]) {
+        lcText = @"已配置（脚本最新）";
+        lcColor = UIColor.systemGreenColor;
+    } else if ([lc isEqualToString:@"not_lc"]) {
+        lcText = @"非 LiveContainer 环境";
+    } else if ([lc hasPrefix:@"failed"]) {
+        NSString *reason = lc.length > 7 ? [lc substringFromIndex:7] : @"未知";
+        if ([reason isEqualToString:@"write"])
+            reason = @"写不了 LCAppInfo.plist";
+        else if ([reason isEqualToString:@"no_plist"])
+            reason = @"找不到 LCAppInfo.plist";
+        else if ([reason isEqualToString:@"no_script"])
+            reason = @"读不到随包脚本";
+        lcText = [NSString stringWithFormat:@"配置失败：%@", reason];
+        lcColor = UIColor.systemRedColor;
+    }
+    [self setDot:_cardDots[5] value:_cardValues[5] color:lcColor text:lcText];
+
     // 角标符号按游戏状态换（图标常驻，符号只换语义）
     ((UIImageView *)_badgeDot.subviews.firstObject).image =
         [UIImage systemImageNamed:stamped ? @"checkmark.seal.fill"
@@ -1152,6 +1234,7 @@ static void sync_stikdebug_scripts(void)
 
 // 「JIT 脚本」：把随包的 rw17-jit26.js 交给 StikDebug（分享面板里选 StikDebug 即导入；也可存储到
 // 文件 / 隔空投送）。优先分享 Documents/stikdebug/ 的副本（文件 app 可见的那份），同步没成时退回 bundle 原件。
+// LiveContainer 用户不需要这一步：LC 一键 JIT 已把脚本 base64 写进 LCAppInfo.plist。
 - (void)jitScriptTapped:(UIButton *)sender
 {
     NSString *name = @"rw17-jit26.js";
@@ -1164,7 +1247,8 @@ static void sync_stikdebug_scripts(void)
         boot_log(@"JIT 脚本：包里没有 rw17-jit26.js——这包出错了（build-ipa.sh 6.08）");
         return;
     }
-    boot_log(@"JIT 脚本：分享 rw17-jit26.js——分享面板里选 StikDebug 导入，或存储到文件");
+    boot_log(@"JIT 脚本：分享 rw17-jit26.js——分享面板里选 StikDebug 导入，或存储到文件；"
+             "LiveContainer 用户可跳过（LC 一键 JIT 已自动配置）");
     UIActivityViewController *act =
         [[UIActivityViewController alloc] initWithActivityItems:@[[NSURL fileURLWithPath:path]]
                                            applicationActivities:nil];

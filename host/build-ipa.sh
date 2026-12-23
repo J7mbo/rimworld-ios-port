@@ -460,6 +460,31 @@ mkdir -p "$APP/stikdebug"
 cp "$STIK"/*.js "$APP/stikdebug/"
 ls -la "$APP/stikdebug"
 
+# 6.081) LiveContainer 一键 JIT：把当前 rw17-jit26.js 的 base64 写进 app bundle 根的
+#       LCAppInfo.plist（isJITNeeded + jitLaunchScriptJs）。LC 在安装/启动时读这个 plist，
+#       「Launch with JIT」直接把脚本经 stikjit://enable-jit?...&script-data=... 交给
+#       StikDebug，玩家不用手动分享脚本；运行时 launcher.m 还会按内容比对刷新（脚本升级
+#       后仍以 bundle 为准）。base64 去掉换行——URL 的 script-data 不接受换行。
+LC_B64="$(base64 < "$STIK/rw17-jit26.js" | tr -d '\n')"
+[ -n "$LC_B64" ] || { echo "::error::rw17-jit26.js 的 base64 为空"; exit 1; }
+cat > "$APP/LCAppInfo.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>isJITNeeded</key>
+	<true/>
+	<key>jitLaunchScriptJs</key>
+	<string>$LC_B64</string>
+</dict>
+</plist>
+EOF
+plutil -lint "$APP/LCAppInfo.plist" \
+	|| { echo "::error::LCAppInfo.plist 不是合法 plist"; exit 1; }
+grep -qF "$LC_B64" "$APP/LCAppInfo.plist" \
+	|| { echo "::error::LCAppInfo.plist 的 jitLaunchScriptJs 与脚本不一致"; exit 1; }
+echo "LCAppInfo.plist: LiveContainer one-tap JIT configured (jitLaunchScriptJs $(printf '%s' "$LC_B64" | wc -c | tr -d ' ') chars)"
+
 # 6.5) 出包自检：install_name 必须是 @rpath（默认值是构建机绝对路径，设备上 dyld 拒载而 CI 全绿）；
 #      所有自建 dylib 的依赖行里出现构建机路径的，自动 -change 成 @rpath/<basename>（同目录即能解析），
 #      改不动的直接失败，不让坏包出门。
@@ -517,6 +542,12 @@ cd "$ROOT/build-m2"
 [ -f Port17Host.app/stikdebug/rw17-jit26.js ] && cmp -s Port17Host.app/stikdebug/rw17-jit26.js "$ROOT/probe/stikdebug/rw17-jit26.js" \
 	|| { echo "::error::stikdebug/rw17-jit26.js 不在包里或与仓库文件不同"; exit 1; }
 echo "stikdebug/rw17-jit26.js sha256: $(shasum -a 256 Port17Host.app/stikdebug/rw17-jit26.js | cut -d' ' -f1)"
+# LiveContainer 一键 JIT 的 LCAppInfo.plist 必须随包，且 jitLaunchScriptJs 与仓库脚本逐字节对应
+# （base64 重新算一遍比对，不信任 6.081 的中间变量）。
+LC_B64_IPA="$(base64 < "$ROOT/probe/stikdebug/rw17-jit26.js" | tr -d '\n')"
+[ -f Port17Host.app/LCAppInfo.plist ] && grep -qF "$LC_B64_IPA" Port17Host.app/LCAppInfo.plist \
+	|| { echo "::error::LCAppInfo.plist 不在包里或 jitLaunchScriptJs 与仓库脚本不同"; exit 1; }
+echo "LCAppInfo.plist: jitLaunchScriptJs $(printf '%s' "$LC_B64_IPA" | wc -c | tr -d ' ') chars, sha256(base64) $(printf '%s' "$LC_B64_IPA" | shasum -a 256 | cut -d' ' -f1)"
 mkdir Payload
 cp -R Port17Host.app Payload/
 zip -qry port17host-m2.ipa Payload

@@ -77,6 +77,14 @@ The first launch rewrites those game files in place for iOS (about half a minute
 
 iOS gives an ordinary app no executable memory, and this runtime needs it for JIT code. Every launch therefore goes through a debug session that hands Port17 an executable arena:
 
+**LiveContainer (recommended, one-tap JIT, 0.4.72+):**
+
+1. Install the Port17 IPA in LiveContainer. The IPA already ships with an `LCAppInfo.plist` containing the current script; open Port17 once **without** JIT (the launcher is enough; the game does not need to be installed yet) to refresh it. If LiveContainer was already open, fully close and reopen it once so it reloads the app list.
+2. Port17 writes the current `rw17-jit26.js` as base64 into the app bundle's `LCAppInfo.plist` (`jitLaunchScriptJs` + `isJITNeeded=YES`). The launcher's **LC 一键 JIT** card should say **已配置，请关闭后从 LC 重新打开**.
+3. Close Port17, long-press it in LiveContainer → **Settings → Launch with JIT**, choose **StikDebug** as the JIT enabler, then tap **Run**. LiveContainer passes the script to StikDebug through `stikjit://enable-jit?...&script-data=...`; StikDebug attaches by PID and runs it. No manual script import and no manual StikDebug launch are needed.
+
+**SideStore (manual fallback):**
+
 1. **Once:** install StikDebug and import its pairing file; install a VPN app that provides JIT (for example LocalDevVPN), switch it on and stay on the same Wi-Fi network; import [`rw17-jit26.js`](probe/stikdebug/rw17-jit26.js) into StikDebug straight from Port17's launcher — tap **JIT 脚本** and pick StikDebug in the share sheet (or, from StikDebug's import, choose Files → On My iPad → Port17 → stikdebug). The script ships inside the IPA and is refreshed on every install; no computer needed.
 2. **Every time:** in StikDebug run `rw17-jit26` with **Port17** as the target. Port17 waits for the arena (up to 120 seconds) and then starts the game; the script window can be closed once it reports `detached`.
 
